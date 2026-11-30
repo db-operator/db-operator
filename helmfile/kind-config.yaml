@@ -1,5 +1,6 @@
 apiVersion: kind.x-k8s.io/v1alpha4
 kind: Cluster
+name: db-operator-test
 nodes:
 - role: control-plane
   extraPortMappings:

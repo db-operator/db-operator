@@ -244,6 +244,9 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	dbin.Status.MainEndpoint.Host = genericDB.Host
 	dbin.Status.MainEndpoint.Port = genericDB.Port
+	if dbin.Spec.Endpoint.SSLConnection != nil {
+		dbin.Status.MainEndpoint.SSLConnection = *dbin.Spec.Endpoint.SSLConnection
+	}
 
 	if err := r.labelReferencedResources(ctx, dbin); err != nil {
 		log.Error(err, "Failed to label referenced resources")
@@ -329,7 +332,10 @@ func (r *DbInstanceReconciler) labelReferencedResources(ctx context.Context, dbi
 		if err := commonhelper.EnsureLabel(ctx, r.Client, obj, consts.DBINSTANCE_NAME_LABEL_KEY, dbin.Name); err != nil {
 			return err
 		}
-		objEntry := helpers.ObjectMetadataFormat(obj)
+		objEntry, err := helpers.ObjectMetadataFormat(r.Scheme(), obj)
+		if err != nil {
+			return err
+		}
 
 		if !slices.Contains(currentlyWatchedResources, objEntry) {
 			currentlyWatchedResources = append(currentlyWatchedResources, objEntry)

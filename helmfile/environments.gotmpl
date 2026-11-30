@@ -1,0 +1,37 @@
+environments:
+  postgres:
+    kubeContext: kind-db-operator-test
+    values:
+      - postgres:
+          installed: true
+          imageTag: {{ env "POSTGRES_VERSION" | default 18 }}
+  postgres_ssl:
+    kubeContext: kind-db-operator-test
+    values:
+      - postgres:
+          installed: true
+          imageTag: {{ env "POSTGRES_VERSION" | default 18 }}
+        ssl:
+          enabled: true
+          skipVerify: false
+  mariadb:
+    kubeContext: kind-db-operator-test
+    values:
+      - mariadb:
+          installed: true
+          imageTag: {{ env "MARIADB_VERSION" | default 12 }}
+  mariadb_ssl:
+    kubeContext: kind-db-operator-test
+    values:
+      - mariadb:
+          installed: true
+          imageTag: {{ env "MARIADB_VERSION" | default 12 }}
+        ssl:
+          enabled: true
+          skipVerify: false
+  clickhouse:
+    kubeContext: kind-db-operator-test
+    values:
+      - clickhouse:
+          installed: true
+          imageTag: {{ env "CLICKHOUSE_VERSION" | default 26.8 }}

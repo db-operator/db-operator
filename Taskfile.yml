@@ -11,8 +11,12 @@ includes:
   container: ./taskfiles/container.yaml
   kubebuilder: ./taskfiles/kubebuilder.yaml
   test: ./taskfiles/test.yaml
-  kind: ./taskfiles/kind.yaml
-  helmfile: ./taskfiles/helmfile.yaml
+  kind:
+    taskfile: ./taskfiles/kind.yaml
+    dir: ./helmfile/
+  helmfile:
+    taskfile: ./taskfiles/helmfile.yaml
+    dir: ./helmfile/
   docs:
     taskfile: ./taskfiles/docs.yaml
     dir: ./documentation/

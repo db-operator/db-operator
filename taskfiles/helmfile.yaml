@@ -3,10 +3,24 @@
 version: "3"
 
 tasks:
+  apply:
+    desc: Apply helmfile with an env
+    requires:
+      vars:
+        - ENV
+    cmd: 'helmfile -e {{.ENV}} sync'
+  destroy:
+    desc: Destroy helmfile with an env
+    requires:
+      vars:
+        - ENV
+    cmd: 'helmfile -e {{.ENV}} destroy'
   postgres:
-    env:
-      POSTGRES_INSTALL: "true"
-    cmd: helmfile sync
+    cmd: helmfile sync -e postgres
+
+
+  postgres_ssl:
+    cmd: helmfile list -e postgres_ssl
 
   mariadb:
     env:
