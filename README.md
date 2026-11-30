@@ -12,6 +12,7 @@ DB Operator provides following features:
 * Creating of custom connection strings using **GO templates**
 
 ## Documentation
+
 * [Get Started](./documentation/docs/index.md)
 * [Configure instances](./documentation/docs/dbinstances.md)
 * [Manage databases](./documentation/docs/database.md)
@@ -20,11 +21,17 @@ DB Operator provides following features:
 
 ## Quickstart
 
-### To install DB Operator with helm:
+### To install DB Operator with helm
 
 ```
-$ helm repo add db-operator https://db-operator.github.io/charts/
-$ helm install --name my-release db-operator/db-operator
+helm repo add db-operator https://db-operator.github.io/charts/
+helm install --name my-release db-operator/db-operator
 ```
 
 To see more options of helm values, [see the chart repo]([https://github.com/db-operator/charts/tree/main/charts/db-operator])
+
+## Contributing
+
+Contributions are welcome! Please read the
+[Contributing Guidelines](CONTRIBUTING.md)
+before submitting a pull request.
