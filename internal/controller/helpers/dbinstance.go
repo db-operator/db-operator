@@ -25,8 +25,10 @@ import (
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
 // CheckGrantRules checks if the given namespace matches the regex defined in the GrantRule.
@@ -138,8 +140,14 @@ func ObjectFromValueSource(ctx context.Context, client client.Client, valueFrom 
 }
 
 // ObjectMetadataFormat returns a string representation of the object metadata in the format "kind/namespace/name".
-func ObjectMetadataFormat(obj client.Object) string {
-	return fmt.Sprintf("%s/%s/%s", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetNamespace(), obj.GetName())
+// The kind is resolved from the scheme, because TypeMeta is not guaranteed to be set on typed objects
+// (e.g. it's empty when an object is fetched by a non-cached client).
+func ObjectMetadataFormat(scheme *runtime.Scheme, obj client.Object) (string, error) {
+	gvk, err := apiutil.GVKForObject(obj, scheme)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%s/%s", gvk.Kind, obj.GetNamespace(), obj.GetName()), nil
 }
 
 // ObjectFromFormattedString parses a string in the format "kind/namespace/name" and returns the corresponding object.

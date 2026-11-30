@@ -45,7 +45,7 @@ var (
 	testEnv   *envtest.Environment
 )
 
-func TestControllersReconcilers(t *testing.T) {
+func TestLegControllersReconcilers(t *testing.T) {
 	RegisterFailHandler(Fail)
 
 	RunSpecs(t, "Kubernetes reconciler suite")

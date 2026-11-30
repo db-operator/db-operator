@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
@@ -507,19 +508,31 @@ func TestUnitGetResourceFromValueSource(t *testing.T) {
 }
 
 func TestUnitObjectMetadataFormat(t *testing.T) {
-	kind := "Secret"
-	name := "credentials"
-	namespace := "default"
-	obj := &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{
-			Kind: kind,
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-	}
-	assert.Equal(t, "Secret/default/credentials", helpers.ObjectMetadataFormat(obj))
+	scheme := runtime.NewScheme()
+	assert.NoError(t, corev1.AddToScheme(scheme))
+
+	t.Run("Secret without TypeMeta", func(t *testing.T) {
+		obj := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "default"},
+		}
+		res, err := helpers.ObjectMetadataFormat(scheme, obj)
+		assert.NoError(t, err)
+		assert.Equal(t, "Secret/default/credentials", res)
+	})
+
+	t.Run("ConfigMap without TypeMeta", func(t *testing.T) {
+		obj := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "default"},
+		}
+		res, err := helpers.ObjectMetadataFormat(scheme, obj)
+		assert.NoError(t, err)
+		assert.Equal(t, "ConfigMap/default/endpoint", res)
+	})
+
+	t.Run("Type not in scheme", func(t *testing.T) {
+		_, err := helpers.ObjectMetadataFormat(runtime.NewScheme(), &corev1.Secret{})
+		assert.Error(t, err)
+	})
 }
 
 func TestUnitObjectFromFormatdedString(t *testing.T) {

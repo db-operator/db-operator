@@ -68,6 +68,11 @@ tasks:
       POSTGRES_USER: db-operator
       POSTGRES_HOST: localhost
       POSTGRES_PORT: 30432
+      CLICKHOUSE_PASSWORD: qwertyu9
+      CLICKHOUSE_USER: admin
+      CLICKHOUSE_HOST: localhost
+      CLICKHOUSE_PORT: 30900
+      CLICKHOUSE_CLUSTER: test_cluster
     cmd: go test -count=1 -tags tests -run "TestControllers" ./...
 
   kubernetes:
