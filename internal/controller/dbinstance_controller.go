@@ -143,7 +143,14 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	dbin.Status.Engine = *dbin.Spec.Engine
 	dbin.Status.ServerStatus = &kindav1.DbInstanceServerStatus{}
-	dbin.Status.MainEndpoint = &kindav1.DbInstanceServerData{}
+	dbin.Status.MainEndpoint = &kindav1.DbInstanceServerData{
+		Host: genericDB.Host,
+		Port: genericDB.Port,
+		SSLConnection: kindav1.DbInstanceSSLConnection{
+			Enabled:    genericDB.SSLEnabled,
+			SkipVerify: genericDB.SkipCAVerify,
+		},
+	}
 	dbin.Status.ReadOnlyEndpoint = &kindav1.DbInstanceServerData{}
 
 	db, err := dbinstance.MakeInterface(genericDB)
@@ -241,12 +248,6 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}
 	dbin.Status.ServerStatus.ManagedDatabasesCount = managedDBCount
-
-	dbin.Status.MainEndpoint.Host = genericDB.Host
-	dbin.Status.MainEndpoint.Port = genericDB.Port
-	if dbin.Spec.Endpoint.SSLConnection != nil {
-		dbin.Status.MainEndpoint.SSLConnection = *dbin.Spec.Endpoint.SSLConnection
-	}
 
 	if err := r.labelReferencedResources(ctx, dbin); err != nil {
 		log.Error(err, "Failed to label referenced resources")

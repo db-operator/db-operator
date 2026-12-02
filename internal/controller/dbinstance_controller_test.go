@@ -27,7 +27,6 @@ import (
 	"github.com/db-operator/db-operator/v2/internal/utils/testutils"
 	"github.com/db-operator/db-operator/v2/pkg/config"
 	"github.com/db-operator/db-operator/v2/pkg/test"
-	. "github.com/onsi/ginkgo/v2"
 	"github.com/stretchr/testify/assert"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -120,6 +119,7 @@ func TestControllersDbInstanceClickhouse(t *testing.T) {
 		SuiteControllersDBInstance(t, instance)
 	})
 }
+
 // prepareSecret creates secret object for testing
 func prepareSecret(name, namespace string, instance *SuiteDbInstanace) *corev1.Secret {
 	return &corev1.Secret{
@@ -258,8 +258,8 @@ func SuiteControllersDBInstance(t *testing.T, instance *SuiteDbInstanace) {
 			},
 		}
 		res, err := r().Reconcile(t.Context(), req)
-		assert.NoError(GinkgoT(), err)
-		assert.Equal(GinkgoT(), res, reconcile.Result{})
+		assert.NoError(t, err)
+		assert.Equal(t, reconcile.Result{}, res)
 	})
 
 	t.Run("Test a full reconciliation loop", func(t *testing.T) {
@@ -287,12 +287,12 @@ func SuiteControllersDBInstance(t *testing.T, instance *SuiteDbInstanace) {
 			assert.NoError(t, err)
 			assert.Equal(t, instance.Backend, dbin.Status.Engine)
 
-			assert.Equal(t, dbin.Status.OperatorVersion, commonhelper.OperatorVersion)
-			assert.Equal(t, res, reconcile.Result{RequeueAfter: interval})
-			assert.Equal(t, dbin.Status.MainEndpoint.Host, instance.Host)
-			assert.Equal(t, dbin.Status.MainEndpoint.Port, instance.Port)
+			assert.Equal(t, commonhelper.OperatorVersion, dbin.Status.OperatorVersion)
+			assert.Equal(t, reconcile.Result{RequeueAfter: interval}, res)
+			assert.Equal(t, instance.Host, dbin.Status.MainEndpoint.Host)
+			assert.Equal(t, instance.Port, dbin.Status.MainEndpoint.Port)
 			if instance.SSL != nil {
-				assert.Equal(t, dbin.Status.MainEndpoint.SSLConnection, *instance.SSL)
+				assert.Equal(t, *instance.SSL, dbin.Status.MainEndpoint.SSLConnection)
 			}
 			assert.True(t, dbin.Status.Ready)
 			assert.Len(t, dbin.Status.WatchedResources, 2)
