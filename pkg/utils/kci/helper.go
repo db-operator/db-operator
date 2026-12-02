@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/mitchellh/hashstructure"
+	"github.com/mitchellh/hashstructure/v2"
 )
 
 func appendIfMissing(slice []string, s string) []string {
@@ -80,7 +80,7 @@ func Retry(attempts int, intervals time.Duration, fn func() error) error {
 
 // GenerateChecksum generates hash value of given interface
 func GenerateChecksum(v interface{}) (string, error) {
-	hash, err := hashstructure.Hash(v, nil)
+	hash, err := hashstructure.Hash(v, hashstructure.FormatV2, nil)
 	if err != nil {
 		return "", err
 	}
