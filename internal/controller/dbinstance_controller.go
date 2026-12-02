@@ -244,6 +244,10 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	dbin.Status.MainEndpoint.Host = genericDB.Host
 	dbin.Status.MainEndpoint.Port = genericDB.Port
+	dbin.Status.MainEndpoint.SSLConnection = kindav1.DbInstanceSSLConnection{
+		Enabled:    genericDB.SSLEnabled,
+		SkipVerify: genericDB.SkipCAVerify,
+	}
 
 	if err := r.labelReferencedResources(ctx, dbin); err != nil {
 		log.Error(err, "Failed to label referenced resources")

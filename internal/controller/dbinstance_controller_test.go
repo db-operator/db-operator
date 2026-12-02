@@ -120,6 +120,10 @@ var _ = Describe("DbInstance Reconciler", func() {
 						},
 					},
 				},
+				SSLConnection: &kindav1.DbInstanceSSLConnection{
+					Enabled:    false,
+					SkipVerify: true,
+				},
 			},
 		},
 	}
@@ -170,6 +174,7 @@ var _ = Describe("DbInstance Reconciler", func() {
 			assert.Equal(GinkgoT(), res, reconcile.Result{RequeueAfter: interval})
 			assert.Equal(GinkgoT(), dbin.Status.MainEndpoint.Host, test.GetPostgresHost())
 			assert.Equal(GinkgoT(), dbin.Status.MainEndpoint.Port, test.GetPostgresPort())
+			assert.Equal(GinkgoT(), *dbinstance.Spec.Endpoint.SSLConnection, dbin.Status.MainEndpoint.SSLConnection)
 
 			assert.True(GinkgoT(), dbin.Status.Ready)
 			assert.Len(GinkgoT(), dbin.Status.WatchedResources, 2)
