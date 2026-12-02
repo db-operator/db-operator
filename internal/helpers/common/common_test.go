@@ -41,7 +41,7 @@ func TestUnitIsDBChangedPostgres(t *testing.T) {
 	}
 
 	common.AddDBChecksum(db, testDbSecret)
-	assert.Equal(t, "11535687189846980805", db.Annotations["checksum/secret"])
+	assert.Equal(t, "10873508420043174801", db.Annotations["checksum/secret"])
 	nochange := common.IsDBChanged(db, testDbSecret)
 	assert.Equal(t, nochange, false, "expected false")
 
@@ -64,7 +64,7 @@ func TestUnitIsDBChangedMysql(t *testing.T) {
 	}
 
 	common.AddDBChecksum(db, testDbSecret)
-	assert.Equal(t, "5437193145901086135", db.Annotations["checksum/secret"])
+	assert.Equal(t, "16659223144690987752", db.Annotations["checksum/secret"])
 	nochange := common.IsDBChanged(db, testDbSecret)
 	assert.Equal(t, nochange, false, "expected false")
 
