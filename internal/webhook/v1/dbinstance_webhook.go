@@ -31,6 +31,13 @@ import (
 // log is for logging in this package.
 var dbinstancelog = logf.Log.WithName("dbinstance-resource")
 
+var (
+	ErrNilAuth            = errors.New(".spec.auth can't be nil")
+	ErrAllPrivileges      = errors.New("it's not allowed to grant ALL PRIVILEGES")
+	ErrNilPassword        = errors.New(".spec.auth.password can't be nil")
+	ErrPasswordNotFromSec = errors.New("password can only be read from a secret")
+)
+
 // SetupDbInstanceWebhookWithManager registers the webhook for DbInstance in the manager.
 func SetupDbInstanceWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &kindarocksv1.DbInstance{}).
@@ -39,49 +46,51 @@ func SetupDbInstanceWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// TODO(user): EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-
 // +kubebuilder:webhook:path=/mutate-kinda-rocks-v1-dbinstance,mutating=true,failurePolicy=fail,sideEffects=None,groups=kinda.rocks,resources=dbinstances,verbs=create;update,versions=v1,name=mdbinstance-v1.kb.io,admissionReviewVersions=v1
 
 // DbInstanceCustomDefaulter struct is responsible for setting default values on the custom resource of the
 // Kind DbInstance when those are created or updated.
-//
-// NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
-// as it is used only for temporary operations and does not need to be deeply copied.
-type DbInstanceCustomDefaulter struct {
-	// TODO(user): Add more fields as needed for defaulting
-}
+type DbInstanceCustomDefaulter struct{}
 
 // Default implements webhook.CustomDefaulter so a webhook will be registered for the Kind DbInstance.
 func (d *DbInstanceCustomDefaulter) Default(_ context.Context, obj *kindarocksv1.DbInstance) error {
 	dbinstancelog.Info("Defaulting for DbInstance", "name", obj.GetName())
-
-	// TODO(user): fill in your defaulting logic.
-
 	return nil
 }
 
-// TODO(user): change verbs to "verbs=create;update;delete" if you want to enable deletion validation.
-// NOTE: If you want to customise the 'path', use the flags '--defaulting-path' or '--validation-path'.
 // +kubebuilder:webhook:path=/validate-kinda-rocks-v1-dbinstance,mutating=false,failurePolicy=fail,sideEffects=None,groups=kinda.rocks,resources=dbinstances,verbs=create;update,versions=v1,name=vdbinstance-v1.kb.io,admissionReviewVersions=v1
 
 // DbInstanceCustomValidator struct is responsible for validating the DbInstance resource
 // when it is created, updated, or deleted.
-//
-// NOTE: The +kubebuilder:object:generate=false marker prevents controller-gen from generating DeepCopy methods,
-// as this struct is used only for temporary operations and does not need to be deeply copied.
-type DbInstanceCustomValidator struct {
-	// TODO(user): Add more fields as needed for validation
+type DbInstanceCustomValidator struct{}
+
+func validateSpec(spec *kindarocksv1.DbInstanceSpec) error {
+	if spec.Auth == nil {
+		return ErrNilAuth
+	}
+
+	if err := validateAllowedPrivileges(spec.AllowedPrivileges); err != nil {
+		return err
+	}
+
+	if err := validatePasswordValue(spec.Auth.Password); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // Password value should be always retrieved from a secret
 func validatePasswordValue(val *kindarocksv1.ValueSource) error {
+	if val == nil {
+		return ErrNilPassword
+	}
 	if val.Value != nil {
-		return errors.New("password can only be read from a secret")
+		return ErrPasswordNotFromSec
 	}
 
 	if val.ValueFrom != nil && val.ValueFrom.ConfigMapKeyRef != nil {
-		return errors.New("password can only be read from a secret")
+		return ErrPasswordNotFromSec
 	}
 
 	return nil
@@ -94,7 +103,7 @@ func validateAllowedPrivileges(privileges []kindarocksv1.DbInstanceAllowedPrivil
 			// that variants of "ALL PRIVILEGES" cannot bypass the check.
 			normalized := strings.ToUpper(strings.Join(strings.Fields(role), " "))
 			if normalized == consts.ALL_PRIVILEGES {
-				return errors.New("it's not allowed to grant ALL PRIVILEGES")
+				return ErrAllPrivileges
 			}
 		}
 	}
@@ -104,11 +113,7 @@ func validateAllowedPrivileges(privileges []kindarocksv1.DbInstanceAllowedPrivil
 // ValidateCreate implements webhook.CustomValidator so a webhook will be registered for the type DbInstance.
 func (v *DbInstanceCustomValidator) ValidateCreate(_ context.Context, obj *kindarocksv1.DbInstance) (admission.Warnings, error) {
 	dbinstancelog.Info("Validation for DbInstance upon creation", "name", obj.GetName())
-	if err := validatePasswordValue(obj.Spec.Auth.Password); err != nil {
-		return nil, err
-	}
-
-	if err := validateAllowedPrivileges(obj.Spec.AllowedPrivileges); err != nil {
+	if err := validateSpec(&obj.Spec); err != nil {
 		return nil, err
 	}
 
@@ -118,11 +123,7 @@ func (v *DbInstanceCustomValidator) ValidateCreate(_ context.Context, obj *kinda
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type DbInstance.
 func (v *DbInstanceCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *kindarocksv1.DbInstance) (admission.Warnings, error) {
 	dbinstancelog.Info("Validation for DbInstance upon update", "name", newObj.GetName())
-	if err := validatePasswordValue(newObj.Spec.Auth.Password); err != nil {
-		return nil, err
-	}
-
-	if err := validateAllowedPrivileges(newObj.Spec.AllowedPrivileges); err != nil {
+	if err := validateSpec(&newObj.Spec); err != nil {
 		return nil, err
 	}
 
