@@ -5,6 +5,7 @@ import (
 
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -274,5 +275,60 @@ spec:
 		err = validateSpec(&dbin.Spec)
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, ErrAllPrivileges)
+	})
+}
+
+func legacyDbin() *kindav1.DbInstance {
+	engine := "postgres"
+	return &kindav1.DbInstance{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "legacy",
+			Finalizers: []string{metav1.FinalizerDeleteDependents},
+		},
+		Spec: kindav1.DbInstanceSpec{Engine: &engine},
+	}
+}
+
+func TestUnitValidateUpdate(t *testing.T) {
+	v := &DbInstanceCustomValidator{}
+
+	t.Run("Metadata-only update on an invalid spec is allowed", func(t *testing.T) {
+		oldObj := legacyDbin()
+		newObj := oldObj.DeepCopy()
+		newObj.Labels = map[string]string{"test": "label"}
+		newObj.Finalizers = nil
+
+		_, err := v.ValidateUpdate(t.Context(), oldObj, newObj)
+		assert.NoError(t, err)
+	})
+
+	t.Run("Update on an object being deleted is allowed", func(t *testing.T) {
+		oldObj := legacyDbin()
+		now := metav1.Now()
+		oldObj.DeletionTimestamp = &now
+		newObj := oldObj.DeepCopy()
+		newObj.Finalizers = nil
+		newObj.Spec.AllowedPrivileges = []kindav1.DbInstanceAllowedPrivileges{{Roles: []string{"ALL PRIVILEGES"}}}
+
+		_, err := v.ValidateUpdate(t.Context(), oldObj, newObj)
+		assert.NoError(t, err)
+	})
+
+	t.Run("Error: spec change on an invalid spec is validated", func(t *testing.T) {
+		oldObj := legacyDbin()
+		newObj := oldObj.DeepCopy()
+		newObj.Spec.AllowedPrivileges = []kindav1.DbInstanceAllowedPrivileges{{Roles: []string{"SELECT"}}}
+
+		_, err := v.ValidateUpdate(t.Context(), oldObj, newObj)
+		assert.ErrorIs(t, err, ErrNilAuth)
+	})
+}
+
+func TestUnitValidateCreate(t *testing.T) {
+	v := &DbInstanceCustomValidator{}
+
+	t.Run("Error: nil auth doesn't panic", func(t *testing.T) {
+		_, err := v.ValidateCreate(t.Context(), legacyDbin())
+		assert.ErrorIs(t, err, ErrNilAuth)
 	})
 }

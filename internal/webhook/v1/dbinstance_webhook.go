@@ -19,6 +19,7 @@ import (
 	"errors"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -123,6 +124,10 @@ func (v *DbInstanceCustomValidator) ValidateCreate(_ context.Context, obj *kinda
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type DbInstance.
 func (v *DbInstanceCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *kindarocksv1.DbInstance) (admission.Warnings, error) {
 	dbinstancelog.Info("Validation for DbInstance upon update", "name", newObj.GetName())
+	if newObj.DeletionTimestamp != nil || equality.Semantic.DeepEqual(oldObj.Spec, newObj.Spec) {
+		return nil, nil
+	}
+
 	if err := validateSpec(&newObj.Spec); err != nil {
 		return nil, err
 	}
