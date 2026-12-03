@@ -146,16 +146,25 @@ func (p Postgres) execSettingRole(ctx context.Context, database, query string, u
 		log.Error(err, "failed to open a db connection")
 		return err
 	}
-	_, err = db.Exec(setUserRole)
+	defer db.Close()
+
+	// Run both statements on one dedicated connection so SET ROLE stays in effect.
+	conn, err := db.Conn(ctx)
 	if err != nil {
+		log.Error(err, "failed to acquire a dedicated db connection")
+		return err
+	}
+	defer conn.Close()
+
+	if _, err = conn.ExecContext(ctx, setUserRole); err != nil {
 		log.Error(err, "failed to set role", "query", setUserRole)
 		return err
 	}
+	if _, err = conn.ExecContext(ctx, query); err != nil {
+		return err
+	}
 
-	defer db.Close()
-	_, err = db.Exec(query)
-
-	return err
+	return nil
 }
 
 func (p Postgres) isDbExist(ctx context.Context, admin *DatabaseUser) bool {

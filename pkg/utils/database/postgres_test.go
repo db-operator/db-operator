@@ -768,3 +768,67 @@ func TestPostgresPresentConnectionForce(t *testing.T) {
 	err := p.deleteDatabase(t.Context(), admin)
 	assert.NoError(t, err)
 }
+
+func TestPostgresExecSettingRoleKeepsRoleOnSameConnection(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, _ := testPostgres()
+	ctx := context.TODO()
+
+	role := &DatabaseUser{
+		Username:   "setting_role_target",
+		Password:   "123123",
+		AccessType: ACCESS_TYPE_READONLY,
+	}
+	assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
+	assert.NoError(t, p.executeExec(ctx, "postgres", `CREATE ROLE "setting_role_target" LOGIN PASSWORD '123123';`, admin))
+	defer func() {
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
+	}()
+
+	// Fails if the second statement lands on a new connection without the role.
+	query := `DO $$ BEGIN IF current_user <> 'setting_role_target' THEN RAISE EXCEPTION 'role not set on second statement, current_user=%', current_user; END IF; END $$;`
+	err := p.execSettingRole(ctx, "postgres", query, role, admin)
+	assert.NoError(t, err)
+}
+
+func TestPostgresReadOnlyUserLifecycleRDSIAMImpersonateWorkaround(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, dbu := testPostgres()
+	dbu.GrantToAdmin = false
+	p.Database = "rdsiamtest"
+	p.Schemas = []string{"permtest"}
+	p.RDSIAMImpersonateWorkaround = true
+	ctx := context.TODO()
+
+	assert.NoError(t, p.createDatabase(ctx, admin))
+	assert.NoError(t, p.createSchemas(ctx, admin))
+	if p.isUserExist(ctx, admin, dbu) {
+		assert.NoError(t, p.setUserPermission(ctx, admin, dbu))
+	} else {
+		assert.NoError(t, p.createUser(ctx, admin, dbu))
+	}
+	readonlyUser := &DatabaseUser{
+		Username:     "rdsreadonly",
+		Password:     "123123",
+		AccessType:   ACCESS_TYPE_READONLY,
+		GrantToAdmin: true,
+	}
+
+	assert.NoError(t, p.createUser(ctx, admin, readonlyUser))
+	assert.NoError(t, p.updateUser(ctx, admin, readonlyUser))
+
+	// Default privileges from the workaround must apply to new objects.
+	createTable := `CREATE TABLE permtest.test_1 (
+		role_id serial PRIMARY KEY,
+		role_name VARCHAR (255) UNIQUE NOT NULL
+	  );`
+	assert.NoError(t, p.execAsUser(ctx, createTable, dbu))
+	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
+	assert.NoError(t, p.execAsUser(ctx, insert, dbu))
+	assert.NoError(t, p.execAsUser(ctx, "SELECT * FROM permtest.test_1", readonlyUser))
+	assert.Error(t, p.execAsUser(ctx, insert, readonlyUser))
+
+	assert.NoError(t, p.revokePermissions(ctx, admin, readonlyUser))
+	assert.NoError(t, p.deleteUser(ctx, admin, readonlyUser))
+	assert.NoError(t, p.deleteDatabase(ctx, admin))
+}
