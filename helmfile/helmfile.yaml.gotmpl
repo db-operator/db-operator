@@ -37,7 +37,7 @@ releases:
       - cert-manager/cert-manager
     {{- end }}
     wait: true
-    version: 0.17.0
+    version: 0.17.3
     values:
       - image:
           tag: {{ .Values.mariadb.imageTag | quote }}
@@ -107,7 +107,7 @@ releases:
   - name: postgres-instance
     namespace: databases
     chart: cloudpirates/postgres
-    version: 0.22.1
+    version: 0.23.0
     wait: true
     {{ if (.Values | get "ssl.enabled" false) }}
     needs:
