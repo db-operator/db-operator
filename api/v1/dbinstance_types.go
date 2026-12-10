@@ -50,8 +50,12 @@ type DbInstanceSpec struct {
 }
 
 type DbInstanceAllowedPrivileges struct {
-	NamespaceRegex string   `json:"namespace"`
-	Roles          []string `json:"roles"`
+	NamespaceRegex string `json:"namespace"`
+	// +optional
+	Roles []string `json:"roles,omitempty"`
+	// Lets Databases in matching namespaces request the REPLICATION attribute. Only has an effect on PostgreSQL instances.
+	// +optional
+	Replication bool `json:"replication,omitempty"`
 }
 
 // DbInstanceGrantRule defines a rule for granting access to a database.

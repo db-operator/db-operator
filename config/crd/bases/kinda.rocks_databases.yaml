@@ -175,6 +175,11 @@ spec:
                     items:
                       type: string
                     type: array
+                  replication:
+                    description: |-
+                      Sets (true) or removes (false) the REPLICATION attribute of the primary user; unset leaves it unchanged.
+                      Setting it must be allowed in the DbInstance's allowedPrivileges.
+                    type: boolean
                   schemas:
                     description: Schemas to create. The primary user receives full
                       access to each schema.

@@ -70,6 +70,9 @@ type Postgres struct {
 	// PostgreSQL template database used to create this database.
 	// This field is immutable.
 	Template string `json:"template,omitempty"`
+	// Sets (true) or removes (false) the REPLICATION attribute of the primary user; unset leaves it unchanged.
+	// Setting it must be allowed in the DbInstance's allowedPrivileges.
+	Replication *bool `json:"replication,omitempty"`
 }
 
 // Observed state of the database.

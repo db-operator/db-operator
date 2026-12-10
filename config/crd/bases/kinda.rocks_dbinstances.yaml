@@ -72,13 +72,16 @@ spec:
                   properties:
                     namespace:
                       type: string
+                    replication:
+                      description: Lets Databases in matching namespaces request the
+                        REPLICATION attribute. Only has an effect on PostgreSQL instances.
+                      type: boolean
                     roles:
                       items:
                         type: string
                       type: array
                   required:
                   - namespace
-                  - roles
                   type: object
                 type: array
               auth:
