@@ -154,12 +154,13 @@ To use the `.extraPrivileges` feature of `DbUsers`, you also need to enabled the
 
 ```yaml
 spec:
-  generic:
-    allowedPrivileges:
-      - namespace: dev-*
-        role: readOnlyAdmin
-      - namespace: "*"
-        role: rds-iam
+  allowedPrivileges:
+    - namespace: ^dev-.*
+      roles:
+        - readOnlyAdmin
+    - namespace: ".*"
+      roles:
+        - rds_iam
 ```
 
 Then you will be able to assign these roles to DbUsers. The roles are not managed by the operator, they must be already present on a server when a user is created.
