@@ -44,6 +44,9 @@ type DatabaseUser struct {
 	// user is revoked from rds_iam, hence it should
 	// happen while it's being deleted
 	GrantToAdminOnDelete bool
+	// PostgreSQL only: sets (true) or removes (false) the REPLICATION attribute,
+	// nil leaves it unchanged
+	Replication *bool
 }
 
 // DatabaseAddress contains host and port of a database instance

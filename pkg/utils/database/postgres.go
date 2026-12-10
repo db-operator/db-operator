@@ -693,7 +693,22 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 		}
 	}
 
+	if user.Replication != nil {
+		query := alterReplicationQuery(user.Username, *user.Replication)
+		if err := p.executeExec(ctx, "postgres", query, admin); err != nil {
+			log.Error(err, "failed setting the replication attribute", "query", query)
+			return err
+		}
+	}
+
 	return nil
+}
+
+func alterReplicationQuery(username string, replication bool) string {
+	if replication {
+		return fmt.Sprintf("ALTER ROLE \"%s\" WITH REPLICATION;", username)
+	}
+	return fmt.Sprintf("ALTER ROLE \"%s\" WITH NOREPLICATION;", username)
 }
 
 func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {

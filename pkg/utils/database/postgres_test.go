@@ -18,11 +18,13 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/db-operator/db-operator/v2/pkg/test"
 	"github.com/stretchr/testify/assert"
+	"k8s.io/utils/ptr"
 )
 
 func testPostgres() (*Postgres, *DatabaseUser) {
@@ -831,4 +833,83 @@ func TestPostgresReadOnlyUserLifecycleRDSIAMImpersonateWorkaround(t *testing.T) 
 	assert.NoError(t, p.revokePermissions(ctx, admin, readonlyUser))
 	assert.NoError(t, p.deleteUser(ctx, admin, readonlyUser))
 	assert.NoError(t, p.deleteDatabase(ctx, admin))
+}
+
+func TestUnitPostgresAlterReplicationQuery(t *testing.T) {
+	assert.Equal(t, `ALTER ROLE "user" WITH REPLICATION;`, alterReplicationQuery("user", true))
+	assert.Equal(t, `ALTER ROLE "user" WITH NOREPLICATION;`, alterReplicationQuery("user", false))
+}
+
+func postgresHasReplication(t *testing.T, p *Postgres, admin *DatabaseUser, username string) bool {
+	t.Helper()
+	q := *p
+	q.Database = "postgres"
+	query := fmt.Sprintf("SELECT rolreplication FROM pg_roles WHERE rolname = '%s';", username)
+	result, err := q.QueryAsUser(t.Context(), query, admin)
+	assert.NoError(t, err)
+	return result == "true"
+}
+
+func TestPostgresReplicationLifecycle(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, dbu := testPostgres()
+	ctx := t.Context()
+	p.Database = "replicationtest"
+	dbu.Username = "replicationuser"
+	t.Cleanup(func() {
+		ctx := context.Background()
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP DATABASE IF EXISTS "replicationtest";`, admin))
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "replicationuser";`, admin))
+	})
+
+	assert.NoError(t, p.createDatabase(ctx, admin))
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.False(t, postgresHasReplication(t, p, admin, dbu.Username))
+
+	// Setting it twice works
+	dbu.Replication = ptr.To(true)
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.True(t, postgresHasReplication(t, p, admin, dbu.Username))
+
+	// Not set: the attribute is not changed
+	dbu.Replication = nil
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.True(t, postgresHasReplication(t, p, admin, dbu.Username))
+
+	// Removing it twice works
+	dbu.Replication = ptr.To(false)
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.False(t, postgresHasReplication(t, p, admin, dbu.Username))
+
+	assert.NoError(t, p.deleteDatabase(ctx, admin))
+	assert.NoError(t, p.deleteUser(ctx, admin, dbu))
+}
+
+// An admin that can't change REPLICATION (as on Amazon RDS) must keep working
+// when replication is not set.
+func TestPostgresReplicationNotSetAdminWithoutReplication(t *testing.T) {
+	superuser := getPostgresAdmin()
+	p, dbu := testPostgres()
+	ctx := t.Context()
+	p.Database = "noreplicationadmin"
+	dbu.Username = "noreplicationuser"
+
+	admin := &DatabaseUser{Username: "noreplicationadmin", Password: "123123"}
+	assert.NoError(t, p.executeExec(ctx, "postgres",
+		`CREATE ROLE "noreplicationadmin" LOGIN PASSWORD '123123' NOSUPERUSER CREATEDB CREATEROLE;`, superuser))
+	t.Cleanup(func() {
+		ctx := context.Background()
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP DATABASE IF EXISTS "noreplicationadmin";`, superuser))
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "noreplicationuser";`, superuser))
+		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "noreplicationadmin";`, superuser))
+	})
+
+	assert.NoError(t, p.createDatabase(ctx, admin))
+	assert.NoError(t, p.createOrUpdateUser(ctx, admin, dbu))
+
+	dbu.Replication = ptr.To(true)
+	assert.Error(t, p.createOrUpdateUser(ctx, admin, dbu))
+	assert.False(t, postgresHasReplication(t, p, superuser, dbu.Username))
 }
