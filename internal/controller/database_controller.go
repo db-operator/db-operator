@@ -532,6 +532,11 @@ func (r *DatabaseReconciler) createDatabase(ctx context.Context, dbcr *kindav1be
 	}
 	dbuser.AccessType = database.ACCESS_TYPE_MAINUSER
 
+	if err := helpers.CheckReplication(dbcr.Spec.Postgres.Replication, dbcr.Status.Engine, dbcr.Namespace, instance.Spec.AllowedPrivileges); err != nil {
+		return err
+	}
+	dbuser.Replication = dbcr.Spec.Postgres.Replication
+
 	adminCred, err := r.getAdminSecret(ctx, dbcr)
 	if err != nil {
 		return err
