@@ -165,6 +165,25 @@ spec:
 
 Then you will be able to assign these roles to DbUsers. The roles are not managed by the operator, they must be already present on a server when a user is created.
 
+#### Replication
+
+On PostgreSQL, Databases can request the `REPLICATION` attribute for their user with `.spec.postgres.replication`, for example to use logical replication. It can't be granted through a role, so `extraPrivileges` doesn't help here. It must be allowed per namespace:
+
+```yaml
+spec:
+  allowedPrivileges:
+    - namespace: ^my-app$
+      replication: true
+```
+
+Be careful with it on shared servers: `REPLICATION` also allows physical replication, for example `pg_basebackup`, which copies every database on the server, if the server accepts replication connections from the user.
+
+The admin user of the instance must be able to change the attribute. On PostgreSQL 16 and newer it needs `CREATEROLE` and `REPLICATION` itself, on older versions it must be a superuser.
+
+Removing `replication: true` from `allowedPrivileges` doesn't remove the attribute from users that already have it. Their Databases fail to reconcile until `.spec.postgres.replication` is unset or set to `false`. When `checkForChanges` is enabled, the failure only shows up on the next full reconcile, for example after an edit to the Database or after adding the `kinda.rocks/db-force-full-reconcile` annotation. To take the attribute away right away, run `ALTER ROLE "<user>" NOREPLICATION;` on the server.
+
+This setting doesn't work on Amazon RDS, where the admin can't change the attribute. There, create a DbUser with `extraPrivileges: [rds_replication]` and allow that role on the instance instead.
+
 ### Instance Vars
 
 It may happen that you need to share the same variable in the Database/DbUser [templates](templates.md). Let's say you have a **RW** and **RO** urls, and your application need two env variables to connect: one - for actibely writing, and another - only for reading.

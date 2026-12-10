@@ -282,6 +282,19 @@ If you initialize a database with `dropPublicSchema: false` and then later chang
 
 There is a support for [Postgres Database Templates](https://www.postgresql.org/docs/current/manage-ag-templatedbs.html). To create a database from template, you need to set `.spec.postgres.template`. It's referencing to a database on the Postgres server, but not to the k8s Database resource that is created by operator, so there is no validation on the db-operator side that a template exists.
 
+### Replication
+
+If the database user needs the PostgreSQL `REPLICATION` attribute, for example to use logical replication, set `.spec.postgres.replication` to `true`. It must be allowed on the instance, see [Allowed Privileges](dbinstances.md#replication).
+
+```yaml
+kind: Database
+spec:
+  postgres:
+    replication: true
+```
+
+Set it to `false` to remove the attribute. If the field is not set, the operator doesn't change the attribute.
+
 ## Reusing an existing secret
 
 It's possible to connect DB Operator to an existing database. To do so you'll need to point the operator to an existing secret. It’s important that the secret follows the format expected by the operator.
