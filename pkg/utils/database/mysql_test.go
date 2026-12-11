@@ -95,6 +95,28 @@ func TestMysqlCreateOrUpdateUser(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.Equal(t, true, m.isUserExist(context.TODO(), admin, dbu))
+
+	// A user name containing SQL syntax must be quoted as a single identifier
+	// or literal: the injected statement must not run with the admin credentials.
+	assert.NoError(t, m.executeQuery(context.TODO(), "DROP USER IF EXISTS 'injection-canary'@'%'", admin))
+	dbu.Username = `testuser'; CREATE USER 'injection-canary'@'%' IDENTIFIED BY 'pwned'; -- `
+
+	err = m.createOrUpdateUser(context.TODO(), admin, dbu)
+	assert.NoError(t, err)
+	canary := "SELECT User FROM mysql.user WHERE user='injection-canary';"
+	assert.False(t, m.isRowExist(context.TODO(), canary, admin), "injected statement executed: canary user exists")
+
+	assert.NoError(t, m.deleteUser(context.TODO(), admin, dbu))
+	assert.NoError(t, m.executeQuery(context.TODO(), "DROP USER IF EXISTS 'injection-canary'@'%'", admin))
+}
+
+func TestUnitMysqlQuoting(t *testing.T) {
+	assert.Equal(t, "`testdb`", mysqlQuoteIdentifier("testdb"))
+	assert.Equal(t, "`user``x`", mysqlQuoteIdentifier("user`x"))
+	assert.Equal(t, "'test'", mysqlQuoteLiteral("test"))
+	assert.Equal(t, `'use\'r'`, mysqlQuoteLiteral("use'r"))
+	assert.Equal(t, `'use\\r'`, mysqlQuoteLiteral(`use\r`))
+	assert.Equal(t, `'use\\\'@x'`, mysqlQuoteLiteral(`use\'@x`))
 }
 
 func TestMysqlQueryAsUser(t *testing.T) {
