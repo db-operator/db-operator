@@ -60,5 +60,12 @@ jobs:
           DIGEST: ${{ steps.push-to-ghcr.outputs.digest }}
           IMAGE: ${{ steps.push-to-ghcr.outputs.registry-path }}
         run: |
-          cosign sign --yes ${IMAGE}@${DIGEST}
-          cosign attest --yes --type vuln --predicate dev-report.json ${IMAGE}@${DIGEST}
+          # Rekor occasionally returns 500s; retry the signing to ride out transient outages
+          for i in $(seq 1 10); do
+            if cosign sign --yes ${IMAGE}@${DIGEST} && cosign attest --yes --type vuln --predicate dev-report.json ${IMAGE}@${DIGEST}; then
+              exit 0
+            fi
+            echo "cosign attempt ${i} failed, retrying in 30s" >&2
+            sleep 30
+          done
+          exit 1
