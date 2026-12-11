@@ -31,14 +31,20 @@ func TestCreatePostgres(t *testing.T) {
 	admin := getPostgresAdmin()
 
 	err := CreateDatabase(context.TODO(), p, admin)
-	assert.Errorf(t, err, "Should get error %v", err)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = DeleteDatabase(context.TODO(), p, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
 	p.Database = "testdb"
 	err = CreateDatabase(context.TODO(), p, admin)
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
 	err = CreateOrUpdateUser(context.TODO(), p, dbu, admin)
-	assert.Errorf(t, err, "Should get error %v", err)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = p.executeExec(context.TODO(), p.Database, `DROP OWNED BY "testuser"""`, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = DeleteUser(context.TODO(), p, dbu, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
 	dbu.Username = "testuser"
 	err = CreateOrUpdateUser(context.TODO(), p, dbu, admin)

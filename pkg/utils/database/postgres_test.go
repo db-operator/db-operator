@@ -114,10 +114,22 @@ func TestPostgresCreateUser(t *testing.T) {
 	err = p.createOrUpdateUser(context.TODO(), admin, dbu)
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
-	dbu.Username = "testuser\""
+	// A user name containing SQL syntax must be quoted as a single identifier:
+	// the injected statement must not run with the admin credentials.
+	assert.NoError(t, p.executeExec(context.TODO(), "postgres", `DROP ROLE IF EXISTS "injection-canary"`, admin))
+	dbu.Username = `testuser"; CREATE ROLE "injection-canary" LOGIN; --`
 
 	err = p.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.Error(t, err, "Should get error")
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	canary := `SELECT 1 FROM pg_roles WHERE rolname = 'injection-canary';`
+	assert.False(t, p.isRowExist(context.TODO(), "postgres", canary, admin.Username, admin.Password),
+		"injected statement executed: canary role exists")
+
+	err = p.executeExec(context.TODO(), p.Database, `DROP OWNED BY "testuser""; CREATE ROLE ""injection-canary"" LOGIN; --"`, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = p.deleteUser(context.TODO(), admin, dbu)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	assert.NoError(t, p.executeExec(context.TODO(), "postgres", `DROP ROLE IF EXISTS "injection-canary"`, admin))
 }
 
 func TestPostgresQueryAsUser(t *testing.T) {
