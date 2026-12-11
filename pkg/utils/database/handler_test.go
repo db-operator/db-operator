@@ -56,9 +56,16 @@ func TestCreateMysql(t *testing.T) {
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
 	err = CreateUser(context.TODO(), m, dbu, admin)
-	assert.Errorf(t, err, "Should get error %v", err)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = DeleteUser(context.TODO(), m, dbu, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	err = DeleteDatabase(context.TODO(), m, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
 
+	m.Database = "testdb"
 	dbu.Username = "testuser"
+	err = CreateDatabase(context.TODO(), m, admin)
+	assert.NoErrorf(t, err, "Unexpected error %v", err)
 	err = CreateUser(context.TODO(), m, dbu, admin)
 	assert.NoErrorf(t, err, "Unexpected error %v", err)
 }

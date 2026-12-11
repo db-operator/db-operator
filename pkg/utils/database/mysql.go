@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/cloudsql-proxy/proxy/dialers/mysql"
@@ -44,6 +45,18 @@ type Mysql struct {
 }
 
 const mysqlDefaultSSLMode = "preferred"
+
+// mysqlQuoteIdentifier quotes a MySQL identifier (database, user, role, ...)
+// with backticks, doubling embedded backticks.
+func mysqlQuoteIdentifier(s string) string {
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
+}
+
+// mysqlQuoteLiteral quotes a MySQL string literal, escaping backslashes and
+// single quotes.
+func mysqlQuoteLiteral(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+}
 
 // Internal helpers, these functions are not part for the `Database` interface
 
@@ -152,7 +165,7 @@ func (m Mysql) isRowExist(ctx context.Context, query string, admin *DatabaseUser
 }
 
 func (m Mysql) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) bool {
-	check := fmt.Sprintf("SELECT User FROM mysql.user WHERE user='%s';", user.Username)
+	check := fmt.Sprintf("SELECT User FROM mysql.user WHERE user=%s;", mysqlQuoteLiteral(user.Username))
 	return m.isRowExist(ctx, check, admin)
 }
 
@@ -172,7 +185,7 @@ func (m Mysql) CheckStatus(ctx context.Context, user *DatabaseUser) error {
 		return fmt.Errorf("db conn test failed - could not establish a connection: %v", err)
 	}
 
-	check := fmt.Sprintf("USE %s", m.Database)
+	check := fmt.Sprintf("USE %s", mysqlQuoteIdentifier(m.Database))
 	if _, err := db.Exec(check); err != nil {
 		return err
 	}
@@ -245,7 +258,7 @@ func (m Mysql) QueryAsUser(ctx context.Context, query string, user *DatabaseUser
 }
 
 func (m Mysql) createDatabase(ctx context.Context, admin *DatabaseUser) error {
-	create := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS `%s`;", m.Database)
+	create := fmt.Sprintf("CREATE DATABASE IF NOT EXISTS %s;", mysqlQuoteIdentifier(m.Database))
 
 	err := m.executeQuery(ctx, create, admin)
 	if err != nil {
@@ -257,7 +270,7 @@ func (m Mysql) createDatabase(ctx context.Context, admin *DatabaseUser) error {
 
 func (m Mysql) deleteDatabase(ctx context.Context, admin *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	create := fmt.Sprintf("DROP DATABASE IF EXISTS `%s`;", m.Database)
+	create := fmt.Sprintf("DROP DATABASE IF EXISTS %s;", mysqlQuoteIdentifier(m.Database))
 
 	err := kci.Retry(3, 5*time.Second, func() error {
 		err := m.executeQuery(ctx, create, admin)
@@ -295,7 +308,7 @@ func (m Mysql) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, user
 }
 
 func (m Mysql) createUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
-	create := fmt.Sprintf("CREATE USER `%s` IDENTIFIED BY '%s';", user.Username, user.Password)
+	create := fmt.Sprintf("CREATE USER %s IDENTIFIED BY %s;", mysqlQuoteIdentifier(user.Username), mysqlQuoteLiteral(user.Password))
 
 	if !m.isUserExist(ctx, admin, user) {
 		err := m.executeQuery(ctx, create, admin)
@@ -315,7 +328,7 @@ func (m Mysql) createUser(ctx context.Context, admin *DatabaseUser, user *Databa
 }
 
 func (m Mysql) updateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
-	update := fmt.Sprintf("ALTER USER `%s` IDENTIFIED BY '%s';", user.Username, user.Password)
+	update := fmt.Sprintf("ALTER USER %s IDENTIFIED BY %s;", mysqlQuoteIdentifier(user.Username), mysqlQuoteLiteral(user.Password))
 
 	if !m.isUserExist(ctx, admin, user) {
 		err := fmt.Errorf("user doesn't exist yet: %s", user.Username)
@@ -337,19 +350,19 @@ func (m Mysql) updateUser(ctx context.Context, admin *DatabaseUser, user *Databa
 func (m Mysql) setUserPermission(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	switch user.AccessType {
 	case ACCESS_TYPE_MAINUSER:
-		grant := fmt.Sprintf("GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%%';", m.Database, user.Username)
+		grant := fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'%%';", mysqlQuoteIdentifier(m.Database), mysqlQuoteLiteral(user.Username))
 		err := m.executeQuery(ctx, grant, admin)
 		if err != nil {
 			return err
 		}
 	case ACCESS_TYPE_READONLY:
-		grant := fmt.Sprintf("GRANT SELECT ON `%s`.* TO '%s'@'%%';", m.Database, user.Username)
+		grant := fmt.Sprintf("GRANT SELECT ON %s.* TO %s@'%%';", mysqlQuoteIdentifier(m.Database), mysqlQuoteLiteral(user.Username))
 		err := m.executeQuery(ctx, grant, admin)
 		if err != nil {
 			return err
 		}
 	case ACCESS_TYPE_READWRITE:
-		grant := fmt.Sprintf("GRANT SELECT, UPDATE, INSERT, DELETE ON `%s`.* TO '%s'@'%%';", m.Database, user.Username)
+		grant := fmt.Sprintf("GRANT SELECT, UPDATE, INSERT, DELETE ON %s.* TO %s@'%%';", mysqlQuoteIdentifier(m.Database), mysqlQuoteLiteral(user.Username))
 		err := m.executeQuery(ctx, grant, admin)
 		if err != nil {
 			return err
@@ -359,7 +372,7 @@ func (m Mysql) setUserPermission(ctx context.Context, admin *DatabaseUser, user 
 		return err
 	}
 	for _, role := range user.ExtraPrivileges {
-		grantRole := fmt.Sprintf("GRANT \"%s\" to \"%s\"", role, user.Username)
+		grantRole := fmt.Sprintf("GRANT %s to %s", mysqlQuoteLiteral(role), mysqlQuoteLiteral(user.Username))
 		if err := m.executeQuery(ctx, grantRole, admin); err != nil {
 			return err
 		}
@@ -376,7 +389,7 @@ func (p Mysql) revokePermissions(ctx context.Context, admin *DatabaseUser, user 
 }
 
 func (m Mysql) deleteUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
-	delete := fmt.Sprintf("DROP USER `%s`;", user.Username)
+	delete := fmt.Sprintf("DROP USER %s;", mysqlQuoteIdentifier(user.Username))
 
 	if m.isUserExist(ctx, admin, user) {
 		err := m.executeQuery(ctx, delete, admin)
