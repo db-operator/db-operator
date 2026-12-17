@@ -38,7 +38,7 @@ These fields are available for templating:
 - **Hostname**: The same value as for the db host in the connection configmap
 - **Port**: The same value as for the db port in the connection configmap
 - **Database**: The same value as for the db name in the creds secret
-- **Username**: The same value as for the dab user in the creds secret
+- **Username**: The same value as for the db user in the creds secret
 - **Password**: The same value as for the password in the creds secret
 
 So to create a full connection string, you could use a template like that:
@@ -82,7 +82,7 @@ This will produce the following entries:
 
 #### Query
 
-When using `Query` you need to make sure that you query returns only one value. For example:
+When using `Query` you need to make sure that your query returns only one value. For example:
 
 ```yaml
 ...
