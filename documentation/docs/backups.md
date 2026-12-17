@@ -38,7 +38,7 @@ Once you set `.spec.backup.enable` to `true`, DB Operator will create a cronjob 
 
 It's possible to provide a secret that would be used as environment for the backup pod.
 
-Default containers are using `rclone` that is hardcoded to use a backend with the name `storage`, so to configure them using environment variables, you'll need to create a secret like that:
+Default containers use `rclone`, which is hardcoded to use a backend with the name `storage`, so to configure them using environment variables, you'll need to create a secret like that:
 
 ```
 apiVersion: v1

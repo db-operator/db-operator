@@ -5,8 +5,8 @@ icon: lucide/user
 
 **DbUsers** can be used to manage users on a database server.
 
-When you create a `Database`, db-operator will create a main user, that full access to the created database. You should use this user for you workloads.
-If you happen to need more users on your database, you can use `DbUser` Custom Resource
+When you create a `Database`, db-operator will create a main user that has full access to the created database. You should use this user for your workloads.
+If you happen to need more users on your database, you can use the `DbUser` Custom Resource.
 
 ## How to create DbUsers
 
@@ -99,7 +99,7 @@ By default the operator is trying to make sure, that the user that it's trying t
 
 So if a user already exists on a server, when a **CR** is created, operator will not try to manage it.
 
-If you need the operator to be able to managed existing users, you need to set the following annotation:
+If you need the operator to be able to manage existing users, you need to set the following annotation:
 
 ```yaml
 kinda.rocks/allow-existing-user: "true"

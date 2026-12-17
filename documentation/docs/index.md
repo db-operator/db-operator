@@ -95,17 +95,17 @@ apiVersion: kinda.rocks/v1beta1
 kind: DbInstance
 metadata:
   name: postgres
-spec
+spec:
   adminSecretRef:
-    Name: admin-creds
-    Namespace: postgres
+    name: admin-creds
+    namespace: postgres
   # Backup is a legacy setting, please set it like this
   # it's going to be removed in the next api version
   backup:
     bucket: ""
   engine: postgres
   generic:
-    host: postgre.postgres.svc.cluster.local
+    host: postgres.postgres.svc.cluster.local
     port: "5432"
   monitoring:
     enabled: false
@@ -147,7 +147,7 @@ spec:
 
 [Read more about templates here](./templates.md)
 
-> (@allanger): This logic might be changed when the `Database` resource will be upgrade to the version `v1`
+> (@allanger): This logic might be changed when the `Database` resource will be upgraded to the version `v1`
 After the reconciliation you should be able to find a `ConfigMap` and a `Secret` in the namespace `my-namespace`. They both will be called `my-app-db-creds`, and you can use them to connect your application to the database. No manual interactions are needed, everything is managed within a Kubernetes cluster.
 
 ## F.A.Q
@@ -162,10 +162,10 @@ If ArgoCD is used to manage Databases and the `cleanup` is set to `true`, please
 
 DB Operator is reading the secret using the `spec.secretName` entry. If this secret doesn't exist, operator will create it and read data out of it. But if a secret is found, it will try to get items that are required to connect to a database from there.
 
-There are the keys, they a secret must contain:
+These are the keys a secret must contain:
 
 ```
-# for PosrgreSQL
+# for PostgreSQL
 POSTGRES_DB: $DATABASE_NAME
 POSTGRES_PASSWORD: $PASSWORD
 POSTGRES_USER: $USERNAME
@@ -177,7 +177,7 @@ USER: $USER
 
 ### How to rotate passwords?
 
-To rotate a db password with a help of DB Operator, it's enough to remove/update the secret that is used by a database. You might need to restart pods that are using these secrets to reload the environment.
+To rotate a db password with the help of DB Operator, it's enough to remove/update the secret that is used by a database. You might need to restart pods that are using these secrets to reload the environment.
 
 ### Is ARM supported?
 
