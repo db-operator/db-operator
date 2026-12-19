@@ -140,7 +140,7 @@ func (p Postgres) execAsUser(ctx context.Context, query string, user *DatabaseUs
 
 func (p Postgres) execSettingRole(ctx context.Context, database, query string, user *DatabaseUser, admin *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	setUserRole := fmt.Sprintf("SET ROLE \"%s\"", user.Username)
+	setUserRole := fmt.Sprintf("SET ROLE %s", pq.QuoteIdentifier(user.Username))
 	db, err := p.getDbConn(database, admin.Username, admin.Password)
 	if err != nil {
 		log.Error(err, "failed to open a db connection")
@@ -168,13 +168,13 @@ func (p Postgres) execSettingRole(ctx context.Context, database, query string, u
 }
 
 func (p Postgres) isDbExist(ctx context.Context, admin *DatabaseUser) bool {
-	check := fmt.Sprintf("SELECT 1 FROM pg_database WHERE datname = '%s';", p.Database)
+	check := fmt.Sprintf("SELECT 1 FROM pg_database WHERE datname = %s;", pq.QuoteLiteral(p.Database))
 
 	return p.isRowExist(ctx, "postgres", check, admin.Username, admin.Password)
 }
 
 func (p Postgres) isUserExist(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) bool {
-	check := fmt.Sprintf("SELECT 1 FROM pg_user WHERE usename = '%s';", user.Username)
+	check := fmt.Sprintf("SELECT 1 FROM pg_user WHERE usename = %s;", pq.QuoteLiteral(user.Username))
 
 	return p.isRowExist(ctx, "postgres", check, admin.Username, admin.Password)
 }
@@ -380,9 +380,9 @@ func (p Postgres) createDatabase(ctx context.Context, admin *DatabaseUser) error
 	var create string
 	if len(p.Template) > 0 {
 		log.Info("Creating database from template", "database", p.Database, "template", p.Template)
-		create = fmt.Sprintf("CREATE DATABASE \"%s\" TEMPLATE \"%s\";", p.Database, p.Template)
+		create = fmt.Sprintf("CREATE DATABASE %s TEMPLATE %s;", pq.QuoteIdentifier(p.Database), pq.QuoteIdentifier(p.Template))
 	} else {
-		create = fmt.Sprintf("CREATE DATABASE \"%s\";", p.Database)
+		create = fmt.Sprintf("CREATE DATABASE %s;", pq.QuoteIdentifier(p.Database))
 	}
 
 	if !p.isDbExist(ctx, admin) {
@@ -426,8 +426,8 @@ func (p Postgres) createDatabase(ctx context.Context, admin *DatabaseUser) error
 
 func (p Postgres) deleteDatabase(ctx context.Context, admin *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	revoke := fmt.Sprintf("REVOKE CONNECT ON DATABASE \"%s\" FROM PUBLIC, \"%s\";", p.Database, admin.Username)
-	delete := fmt.Sprintf("DROP DATABASE \"%s\"", p.Database)
+	revoke := fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, %s;", pq.QuoteIdentifier(p.Database), pq.QuoteIdentifier(admin.Username))
+	delete := fmt.Sprintf("DROP DATABASE %s", pq.QuoteIdentifier(p.Database))
 
 	if p.ForceDelete {
 		delete = fmt.Sprintf("%s WITH (FORCE)", delete)
@@ -480,7 +480,7 @@ func (p Postgres) createOrUpdateUser(ctx context.Context, admin *DatabaseUser, u
 
 func (p Postgres) createUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	create := fmt.Sprintf("CREATE USER \"%s\" WITH ENCRYPTED PASSWORD '%s' NOSUPERUSER;", user.Username, user.Password)
+	create := fmt.Sprintf("CREATE USER %s WITH ENCRYPTED PASSWORD %s NOSUPERUSER;", pq.QuoteIdentifier(user.Username), pq.QuoteLiteral(user.Password))
 
 	if !p.isUserExist(ctx, admin, user) {
 		err := p.executeExec(ctx, "postgres", create, admin)
@@ -502,7 +502,7 @@ func (p Postgres) createUser(ctx context.Context, admin *DatabaseUser, user *Dat
 
 func (p Postgres) updateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	update := fmt.Sprintf("ALTER ROLE \"%s\" WITH ENCRYPTED PASSWORD '%s';", user.Username, user.Password)
+	update := fmt.Sprintf("ALTER ROLE %s WITH ENCRYPTED PASSWORD %s;", pq.QuoteIdentifier(user.Username), pq.QuoteLiteral(user.Password))
 
 	if !p.isUserExist(ctx, admin, user) {
 		err := fmt.Errorf("user doesn't exist yet: %s", user.Username)
@@ -537,7 +537,7 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 	// Grant user role to the admin user. It's required to make generic instances work with Azure.
 	if user.GrantToAdmin {
 		actingUser = admin
-		assignRoleToAdmin := fmt.Sprintf("GRANT \"%s\" TO \"%s\";", user.Username, admin.Username)
+		assignRoleToAdmin := fmt.Sprintf("GRANT %s TO %s;", pq.QuoteIdentifier(user.Username), pq.QuoteIdentifier(admin.Username))
 		if err := p.executeExec(ctx, p.Database, assignRoleToAdmin, admin); err != nil {
 			log.Error(err, "failed granting user to admin", "username", user.Username, "admin", admin.Username)
 		}
@@ -547,20 +547,20 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 
 	switch user.AccessType {
 	case ACCESS_TYPE_MAINUSER:
-		grant := fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE \"%s\" TO \"%s\";", p.Database, user.Username)
+		grant := fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE %s TO %s;", pq.QuoteIdentifier(p.Database), pq.QuoteIdentifier(user.Username))
 		err := p.executeExec(ctx, "postgres", grant, admin)
 		if err != nil {
 			log.Error(err, "failed granting all privileges to user", "query", grant)
 			return err
 		}
-		grantCreateToAdmin := fmt.Sprintf("GRANT CREATE ON DATABASE \"%s\" to \"%s\";", p.Database, admin.Username)
+		grantCreateToAdmin := fmt.Sprintf("GRANT CREATE ON DATABASE %s to %s;", pq.QuoteIdentifier(p.Database), pq.QuoteIdentifier(admin.Username))
 		if err := p.executeExec(ctx, p.Database, grantCreateToAdmin, admin); err != nil {
 			log.Error(err, "failed to grant usage access on database", "username", user.Username, "database", p.Database)
 			return err
 		}
 
 		for _, s := range schemas {
-			grantUserAccess := fmt.Sprintf("GRANT ALL ON SCHEMA \"%s\" TO \"%s\"", s, user.Username)
+			grantUserAccess := fmt.Sprintf("GRANT ALL ON SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
 			if err := p.executeExec(ctx, p.Database, grantUserAccess, admin); err != nil {
 				log.Error(err, "failed to grant usage access on schema", "username", user.Username, "schema", s)
 				return err
@@ -568,20 +568,20 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 		}
 	case ACCESS_TYPE_READWRITE:
 		for _, s := range schemas {
-			grantUsage := fmt.Sprintf("GRANT USAGE ON SCHEMA \"%s\" TO \"%s\"", s, user.Username)
-			grantTables := fmt.Sprintf("GRANT SELECT, INSERT, DELETE, UPDATE, TRUNCATE ON ALL TABLES IN SCHEMA \"%s\" TO \"%s\"", s, user.Username)
+			grantUsage := fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
+			grantTables := fmt.Sprintf("GRANT SELECT, INSERT, DELETE, UPDATE, TRUNCATE ON ALL TABLES IN SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
 			defaultPrivileges := fmt.Sprintf(
-				"ALTER DEFAULT PRIVILEGES FOR ROLE \"%s\" IN SCHEMA \"%s\" GRANT SELECT, INSERT, DELETE, UPDATE, TRUNCATE ON TABLES TO \"%s\";",
-				p.MainUser.Username,
-				s,
-				user.Username,
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT, INSERT, DELETE, UPDATE, TRUNCATE ON TABLES TO %s;",
+				pq.QuoteIdentifier(p.MainUser.Username),
+				pq.QuoteIdentifier(s),
+				pq.QuoteIdentifier(user.Username),
 			)
-			grantSequences := fmt.Sprintf("GRANT UPDATE, USAGE, SELECT ON ALL SEQUENCES IN SCHEMA \"%s\" TO \"%s\"", s, user.Username)
+			grantSequences := fmt.Sprintf("GRANT UPDATE, USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
 			defaultPrivilegesSeq := fmt.Sprintf(
-				"ALTER DEFAULT PRIVILEGES FOR ROLE \"%s\" IN SCHEMA \"%s\" GRANT UPDATE, USAGE, SELECT ON SEQUENCES TO \"%s\";",
-				p.MainUser.Username,
-				s,
-				user.Username,
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT UPDATE, USAGE, SELECT ON SEQUENCES TO %s;",
+				pq.QuoteIdentifier(p.MainUser.Username),
+				pq.QuoteIdentifier(s),
+				pq.QuoteIdentifier(user.Username),
 			)
 
 			err := p.executeExec(ctx, p.Database, grantUsage, admin)
@@ -627,20 +627,20 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 		}
 	case ACCESS_TYPE_READONLY:
 		for _, s := range schemas {
-			grantUsage := fmt.Sprintf("GRANT USAGE ON SCHEMA \"%s\" TO \"%s\"", s, user.Username)
-			grantTables := fmt.Sprintf("GRANT SELECT ON ALL TABLES IN SCHEMA \"%s\" TO \"%s\"", s, user.Username)
+			grantUsage := fmt.Sprintf("GRANT USAGE ON SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
+			grantTables := fmt.Sprintf("GRANT SELECT ON ALL TABLES IN SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
 			defaultPrivileges := fmt.Sprintf(
-				"ALTER DEFAULT PRIVILEGES FOR ROLE \"%s\" IN SCHEMA \"%s\" GRANT SELECT ON TABLES TO \"%s\";",
-				p.MainUser.Username,
-				s,
-				user.Username,
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT ON TABLES TO %s;",
+				pq.QuoteIdentifier(p.MainUser.Username),
+				pq.QuoteIdentifier(s),
+				pq.QuoteIdentifier(user.Username),
 			)
-			grantSequences := fmt.Sprintf("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA \"%s\" TO \"%s\"", s, user.Username)
+			grantSequences := fmt.Sprintf("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %s TO %s", pq.QuoteIdentifier(s), pq.QuoteIdentifier(user.Username))
 			defaultPrivilegesSeq := fmt.Sprintf(
-				"ALTER DEFAULT PRIVILEGES FOR ROLE \"%s\" IN SCHEMA \"%s\" GRANT USAGE, SELECT ON SEQUENCES TO \"%s\";",
-				p.MainUser.Username,
-				s,
-				user.Username,
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT USAGE, SELECT ON SEQUENCES TO %s;",
+				pq.QuoteIdentifier(p.MainUser.Username),
+				pq.QuoteIdentifier(s),
+				pq.QuoteIdentifier(user.Username),
 			)
 			err := p.executeExec(ctx, p.Database, grantUsage, admin)
 			if err != nil {
@@ -687,7 +687,7 @@ func (p Postgres) setUserPermission(ctx context.Context, admin *DatabaseUser, us
 	}
 
 	for _, role := range user.ExtraPrivileges {
-		grantRole := fmt.Sprintf("GRANT \"%s\" to \"%s\"", role, user.Username)
+		grantRole := fmt.Sprintf("GRANT %s to %s", pq.QuoteIdentifier(role), pq.QuoteIdentifier(user.Username))
 		if err := p.executeExec(ctx, "postgres", grantRole, admin); err != nil {
 			return err
 		}
@@ -706,14 +706,14 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 
 		// Remove all extra roles
 		for _, role := range user.ExtraPrivileges {
-			grantRole := fmt.Sprintf("REVOKE \"%s\" from \"%s\"", role, user.Username)
+			grantRole := fmt.Sprintf("REVOKE %s from %s", pq.QuoteIdentifier(role), pq.QuoteIdentifier(user.Username))
 			if err := p.executeExec(ctx, "postgres", grantRole, admin); err != nil {
 				return err
 			}
 		}
 		if !user.GrantToAdmin && user.GrantToAdminOnDelete {
 			log.Info("Granting user to admin", "user", user.Username)
-			assignRoleToAdmin := fmt.Sprintf("GRANT \"%s\" TO \"%s\";", user.Username, admin.Username)
+			assignRoleToAdmin := fmt.Sprintf("GRANT %s TO %s;", pq.QuoteIdentifier(user.Username), pq.QuoteIdentifier(admin.Username))
 			if err := p.executeExec(ctx, p.Database, assignRoleToAdmin, admin); err != nil {
 				log.Error(err, "failed granting user to admin", "username", user.Username, "admin", admin.Username)
 			}
@@ -721,21 +721,21 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 
 		for _, schema := range schemas {
 			revokeDefaults := fmt.Sprintf(
-				"ALTER DEFAULT PRIVILEGES FOR ROLE \"%s\" IN SCHEMA \"%s\" REVOKE ALL ON TABLES FROM \"%s\";",
-				p.MainUser.Username,
-				schema,
-				user.Username,
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s REVOKE ALL ON TABLES FROM %s;",
+				pq.QuoteIdentifier(p.MainUser.Username),
+				pq.QuoteIdentifier(schema),
+				pq.QuoteIdentifier(user.Username),
 			)
 			if err := p.executeExec(ctx, p.Database, revokeDefaults, admin); err != nil {
 				log.Error(err, "failed removing default privileges from schema", "username", user.Username, "schema", schema)
 				return err
 			}
-			revokeAll := fmt.Sprintf("REVOKE ALL ON SCHEMA \"%s\" FROM \"%s\";", schema, user.Username)
+			revokeAll := fmt.Sprintf("REVOKE ALL ON SCHEMA %s FROM %s;", pq.QuoteIdentifier(schema), pq.QuoteIdentifier(user.Username))
 			if err := p.executeExec(ctx, p.Database, revokeAll, admin); err != nil {
 				log.Error(err, "failed revoking privileges from schema", "username", user.Username, "schema", schema)
 				return err
 			}
-			dropOwned := fmt.Sprintf("DROP OWNED BY \"%s\";", user.Username)
+			dropOwned := fmt.Sprintf("DROP OWNED BY %s;", pq.QuoteIdentifier(user.Username))
 			if err := p.executeExec(ctx, p.Database, dropOwned, admin); err != nil {
 				log.Error(err, "failed dropping owned", "username", user.Username)
 				return err
@@ -747,7 +747,7 @@ func (p Postgres) revokePermissions(ctx context.Context, admin *DatabaseUser, us
 
 func (p Postgres) deleteUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error {
 	log := log.FromContext(ctx)
-	delete := fmt.Sprintf("DROP USER \"%s\";", user.Username)
+	delete := fmt.Sprintf("DROP USER %s;", pq.QuoteIdentifier(user.Username))
 	if p.isUserExist(ctx, admin, user) {
 		err := p.executeExec(ctx, "postgres", delete, admin)
 		if err != nil {
