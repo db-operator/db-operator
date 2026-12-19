@@ -14,7 +14,7 @@ A lot of DbInstance values are using the internal `ValueSource` type, so once yo
 
 ### ValueSource
 
-Value source allows user to either set a value directly or read a value from any ConfigMap or Secret in the cluster.
+Value source allows users to either set a value directly or read a value from any ConfigMap or Secret in the cluster.
 
 For example, this reads a key "user" from a secret named "my-secret" from the "my-namespace" namespace:
 
@@ -150,7 +150,7 @@ Currently grants are automatically created, but automatically removing them is n
 
 ### Allowed Privileges
 
-To use the `.extraPrivileges` feature of `DbUsers`, you also need to enabled the privileges on the instance level. Extra privileges is a list of roles that can be granted to `DbUsers`. For example:
+To use the `.extraPrivileges` feature of `DbUsers`, you also need to enable the privileges on the instance level. Extra privileges is a list of roles that can be granted to `DbUsers`. For example:
 
 ```yaml
 spec:
@@ -166,7 +166,7 @@ Then you will be able to assign these roles to DbUsers. The roles are not manage
 
 ### Instance Vars
 
-It may happen that you need to share the same variable in the Database/DbUser [templates](templates.md). Let's say you have a **RW** and **RO** urls, and your application need two env variables to connect: one - for actibely writing, and another - only for reading.
+It may happen that you need to share the same variable in the Database/DbUser [templates](templates.md). Let's say you have a **RW** and **RO** urls, and your application need two env variables to connect: one - for actively writing, and another - only for reading.
 
 The **RW** URL will be available anyway, but how to set a **RO** one.
 
@@ -199,10 +199,10 @@ templates:
 
 If a value of a variable is changed on the instance, it will be also synced for each Database and User.
 
-### UsingSSLconnection
+### Using SSL connection
 
-By default, db-operator use non ssl connection to database instances.
-In case you are using public connection, you can enable ssl connection.
+By default, db-operator uses a non-SSL connection to database instances.
+In case you are using a public connection, you can enable the SSL connection.
 To use ssl connection, set `sslConnection.enabled` to `true` in `DbInstance` spec.
 
 #### No SSL
@@ -277,4 +277,4 @@ DbInstance status contains some information about Database server:
 
 Lists of users and databases can be disabled by setting the `databaseAwareness` to `false` in the operator config.
 
-Database version is not checked on each reconciliation, but only once the TTL exceeded. TTL can be set in the configas `serverVersionTTL`, default value is 1 hour.
+Database version is not checked on each reconciliation, but only once the TTL has expired. TTL can be set in the config as `serverVersionTTL`, default value is 1 hour.
