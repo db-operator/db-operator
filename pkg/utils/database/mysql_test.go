@@ -114,9 +114,9 @@ func TestUnitMysqlQuoting(t *testing.T) {
 	assert.Equal(t, "`testdb`", mysqlQuoteIdentifier("testdb"))
 	assert.Equal(t, "`user``x`", mysqlQuoteIdentifier("user`x"))
 	assert.Equal(t, "'test'", mysqlQuoteLiteral("test"))
-	assert.Equal(t, `'use\'r'`, mysqlQuoteLiteral("use'r"))
+	assert.Equal(t, `'use''r'`, mysqlQuoteLiteral("use'r"))
 	assert.Equal(t, `'use\\r'`, mysqlQuoteLiteral(`use\r`))
-	assert.Equal(t, `'use\\\'@x'`, mysqlQuoteLiteral(`use\'@x`))
+	assert.Equal(t, `'use\\''@x'`, mysqlQuoteLiteral(`use\'@x`))
 }
 
 func TestMysqlQueryAsUser(t *testing.T) {
