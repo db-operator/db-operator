@@ -1,5 +1,6 @@
 /*
  * Copyright 2021 kloeckner.i GmbH
+ * Copyright 2026 DB-Operator Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,16 +19,35 @@ package database
 
 import (
 	"context"
+	"crypto/rand"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/db-operator/db-operator/v2/pkg/test"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func testPostgres() (*Postgres, *DatabaseUser) {
-	dbuser := &DatabaseUser{
-		Username:   "testuser",
+const createTestTable = `CREATE TABLE %s (role_id serial PRIMARY KEY, role_name VARCHAR (255) UNIQUE NOT NULL);`
+
+func getPostgresAdmin() *DatabaseUser {
+	return &DatabaseUser{
+		Username: test.GetPostgresAdminUsername(),
+		Password: test.GetPostgresAdminPassword(),
+	}
+}
+
+func uniqueName() string {
+	return "test_" + strings.ToLower(rand.Text()[:10])
+}
+
+// newPostgres returns a config with a unique database and main user, neither of which exists yet.
+func newPostgres() (*Postgres, *DatabaseUser) {
+	mainUser := &DatabaseUser{
+		Username:   uniqueName(),
 		Password:   "testpassword",
 		AccessType: ACCESS_TYPE_MAINUSER,
 		// Without this grant "Azure" test won't pass
@@ -37,810 +57,540 @@ func testPostgres() (*Postgres, *DatabaseUser) {
 	}
 
 	return &Postgres{
-			Backend:          "local",
-			Host:             test.GetPostgresHost(),
-			Port:             test.GetPostgresPort(),
-			Database:         "testdb",
-			Monitoring:       false,
-			Extensions:       []string{},
-			SSLEnabled:       false,
-			SkipCAVerify:     false,
-			DropPublicSchema: false,
-			Schemas:          []string{},
-			MainUser:         dbuser,
-		},
-		dbuser
+		Backend:  "local",
+		Host:     test.GetPostgresHost(),
+		Port:     test.GetPostgresPort(),
+		Database: uniqueName(),
+		MainUser: mainUser,
+	}, mainUser
 }
 
-func getPostgresAdmin() *DatabaseUser {
-	return &DatabaseUser{
-		Username: test.GetPostgresAdminUsername(),
-		Password: test.GetPostgresAdminPassword(),
+// setupDatabase creates the database and drops it when the test ends.
+func setupDatabase(t *testing.T, p *Postgres) {
+	t.Helper()
+	require.NoError(t, p.createDatabase(t.Context(), getPostgresAdmin()))
+	t.Cleanup(func() {
+		database := *p
+		database.ForceDelete = true
+		// t.Context() is already canceled during cleanup
+		assert.NoError(t, database.deleteDatabase(context.WithoutCancel(t.Context()), getPostgresAdmin()))
+	})
+}
+
+// dropUserOnCleanup must be called after setupDatabase, so the user is dropped
+// while the database holding its privileges still exists.
+func dropUserOnCleanup(t *testing.T, p *Postgres, user *DatabaseUser) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		admin := getPostgresAdmin()
+		if !p.isUserExist(ctx, admin, user) {
+			return
+		}
+		if p.isDbExist(ctx, admin) {
+			dropOwned := "DROP OWNED BY " + pq.QuoteIdentifier(user.Username)
+			assert.NoError(t, p.executeExec(ctx, p.Database, dropOwned, admin))
+		}
+		assert.NoError(t, p.deleteUser(ctx, admin, user))
+	})
+}
+
+func setupUser(t *testing.T, p *Postgres, user *DatabaseUser) {
+	t.Helper()
+	dropUserOnCleanup(t, p, user)
+	require.NoError(t, p.createUser(t.Context(), getPostgresAdmin(), user))
+}
+
+// setupPostgres creates a database with its schemas and main user.
+func setupPostgres(t *testing.T, schemas ...string) (*Postgres, *DatabaseUser) {
+	t.Helper()
+	p, mainUser := newPostgres()
+	p.Schemas = schemas
+	setupDatabase(t, p)
+	require.NoError(t, p.createSchemas(t.Context(), getPostgresAdmin()))
+	setupUser(t, p, mainUser)
+	return p, mainUser
+}
+
+// requireAllowed is assertAllowed for queries that the rest of the test depends on.
+func requireAllowed(t *testing.T, p *Postgres, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		require.NoError(t, p.execAsUser(t.Context(), query, user), query)
+	}
+}
+
+func assertAllowed(t *testing.T, p *Postgres, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.NoError(t, p.execAsUser(t.Context(), query, user), query)
+	}
+}
+
+func assertDenied(t *testing.T, p *Postgres, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.Error(t, p.execAsUser(t.Context(), query, user), query)
 	}
 }
 
 func TestPostgresExecuteQuery(t *testing.T) {
-	testquery := "SELECT 1;"
-	p, _ := testPostgres()
-	admin := getPostgresAdmin()
-
-	assert.NoError(t, p.executeExec(context.TODO(), "postgres", testquery, admin))
+	p, _ := newPostgres()
+	assert.NoError(t, p.executeExec(t.Context(), "postgres", "SELECT 1;", getPostgresAdmin()))
 }
 
 func TestPostgresCreateDatabase(t *testing.T) {
 	admin := getPostgresAdmin()
-	p, _ := testPostgres()
 
-	err := p.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPostgresCreateDatabaseTemplate(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, _ := testPostgres()
-
-	err := p.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Create a table to test template later
-	testquery := `CREATE TABLE test (
-  role_id serial PRIMARY KEY,
-  role_name VARCHAR (255) UNIQUE NOT NULL
-);`
-	assert.NoError(t, p.executeExec(context.TODO(), "postgres", testquery, admin))
-
-	p.Template = p.Database
-	p.Database = "newdatabase"
-	err = p.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	testquery = "SELECT role_id, role_name FROM test;"
-	assert.NoError(t, p.executeExec(context.TODO(), "postgres", testquery, admin))
-
-	testquery = "SELECT role_id, role_name, role_unknown FROM test;"
-	assert.Error(t, p.executeExec(context.TODO(), "postgres", testquery, admin))
-}
-
-func TestPostgresCreateUser(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-
-	err := p.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// A user name containing SQL syntax must be quoted as a single identifier:
-	// the injected statement must not run with the admin credentials.
-	assert.NoError(t, p.executeExec(context.TODO(), "postgres", `DROP ROLE IF EXISTS "injection-canary"`, admin))
-	dbu.Username = `testuser"; CREATE ROLE "injection-canary" LOGIN; --`
-
-	err = p.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-	canary := `SELECT 1 FROM pg_roles WHERE rolname = 'injection-canary';`
-	assert.False(t, p.isRowExist(context.TODO(), "postgres", canary, admin.Username, admin.Password),
-		"injected statement executed: canary role exists")
-
-	err = p.executeExec(context.TODO(), p.Database, `DROP OWNED BY "testuser""; CREATE ROLE ""injection-canary"" LOGIN; --"`, admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-	err = p.deleteUser(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-	assert.NoError(t, p.executeExec(context.TODO(), "postgres", `DROP ROLE IF EXISTS "injection-canary"`, admin))
-}
-
-func TestPostgresQueryAsUser(t *testing.T) {
-	p, dbu := testPostgres()
-
-	if err := p.execAsUser(context.TODO(), "CREATE TABLE test (id integer PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY, name text)", dbu); err != nil {
-		t.Error(err)
-	}
-	if err := p.execAsUser(context.TODO(), "INSERT INTO test VALUES (1, 'test')", dbu); err != nil {
-		t.Error(err)
-	}
-	res, err := p.QueryAsUser(context.TODO(), "SELECT name FROM test", dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-	assert.Equal(t, "test", res)
-
-	_, err = p.QueryAsUser(context.TODO(), "SELECT * FROM test", dbu)
-	assert.Error(t, err)
-
-	if err = p.execAsUser(context.TODO(), "DROP TABLE test", dbu); err != nil {
-		t.Error(err)
-	}
-}
-
-func TestPostgresMainUserLifecycle(t *testing.T) {
-	// Test if it's created
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	p.Database = "maintest"
-	p.Schemas = []string{"permtest"}
-
-	assert.NoError(t, p.createDatabase(context.TODO(), admin))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	createTable = `CREATE TABLE public.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO public.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, dbu))
-	selectQuery = "SELECT * FROM public.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, dbu))
-
-	insert = "INSERT INTO permtest.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO public.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	update := "UPDATE permtest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, dbu))
-	update = "UPDATE public.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, dbu))
-
-	delete := "DELETE FROM permtest.test_1 WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, dbu))
-	delete = "DELETE FROM public.test_1 WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, dbu))
-
-	drop := "DROP TABLE permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE public.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-}
-
-func TestPostgresReadOnlyUserLifecycleNoAdminGrant(t *testing.T) {
-	// Test if it's created
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	dbu.GrantToAdmin = false
-	p.Database = "readonlytest"
-	p.Schemas = []string{"permtest"}
-	assert.NoError(t, p.createDatabase(context.TODO(), admin))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	readonlyUser := &DatabaseUser{
-		Username:     "readonly",
-		Password:     "123123",
-		AccessType:   ACCESS_TYPE_READONLY,
-		GrantToAdmin: true,
-	}
-
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	createSequence := `CREATE SEQUENCE permtest.test START 1`
-	assert.NoError(t, p.execAsUser(context.TODO(), createSequence, dbu))
-
-	err := p.createUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = p.createUser(context.TODO(), admin, readonlyUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = p.updateUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE permtest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, p.execAsUser(context.TODO(), createTable, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-	selectQuery = "SELECT * FROM permtest.test_2"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-
-	insert = "INSERT INTO permtest.test_1 VALUES (2, 'test-2')"
-	assert.Error(t, p.execAsUser(context.TODO(), insert, readonlyUser))
-	insert = "INSERT INTO permtest.test_2 VALUES (2, 'test-2')"
-	assert.Error(t, p.execAsUser(context.TODO(), insert, readonlyUser))
-
-	update := "UPDATE permtest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), update, readonlyUser))
-	update = "UPDATE permtest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), update, readonlyUser))
-
-	truncate := "TRUNCATE TABLE permtest.test_1"
-	assert.Error(t, p.execAsUser(context.TODO(), truncate, readonlyUser))
-	truncate = "TRUNCATE TABLE permtest.test_2"
-	assert.Error(t, p.execAsUser(context.TODO(), truncate, readonlyUser))
-
-	delete := "DELETE FROM permtest.test_1 WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), delete, readonlyUser))
-	delete = "DELETE FROM permtest.test_2 WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), delete, readonlyUser))
-
-	selectQuery = "SELECT nextval('permtest.test');"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-	selectQuery = "SELECT setval('permtest.test', 10);"
-	assert.Error(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-
-	drop := "DROP TABLE permtest.test_1"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE permtest.test_2"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	drop = "DROP SEQUENCE permtest.test"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = p.revokePermissions(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPostgresReadWriteUserLifecycleNoAdminGrant(t *testing.T) {
-	// Test if it's created
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	dbu.GrantToAdmin = false
-	p.Database = "readwritetest"
-	p.Schemas = []string{"permtest"}
-	assert.NoError(t, p.createDatabase(context.TODO(), admin))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	readwriteUser := &DatabaseUser{
-		Username:     "readwrite",
-		Password:     "123123",
-		AccessType:   ACCESS_TYPE_READWRITE,
-		GrantToAdmin: true,
-	}
-
-	createSequence := `CREATE SEQUENCE permtest.test START 1`
-	assert.NoError(t, p.execAsUser(context.TODO(), createSequence, dbu))
-
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	err := p.createUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = p.createUser(context.TODO(), admin, readwriteUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = p.updateUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE permtest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, p.execAsUser(context.TODO(), createTable, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-	selectQuery = "SELECT * FROM permtest.test_2"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-
-	insert = "INSERT INTO permtest.test_1 VALUES (3, 'test-3')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, readwriteUser))
-	insert = "INSERT INTO permtest.test_2 VALUES (3, 'test-3')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, readwriteUser))
-
-	update := "UPDATE permtest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, readwriteUser))
-	update = "UPDATE permtest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, readwriteUser))
-
-	selectQuery = "SELECT nextval('permtest.test');"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-	selectQuery = "SELECT setval('permtest.test', 10);"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-
-	delete := "DELETE FROM permtest.test_1 WHERE role_id = 2"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, readwriteUser))
-	delete = "DELETE FROM permtest.test_2 WHERE role_id = 2"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, readwriteUser))
-
-	truncate := "TRUNCATE TABLE permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), truncate, readwriteUser))
-	truncate = "TRUNCATE TABLE permtest.test_2"
-	assert.NoError(t, p.execAsUser(context.TODO(), truncate, readwriteUser))
-
-	drop := "DROP TABLE permtest.test_1"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE permtest.test_2"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	drop = "DROP SEQUENCE permtest.test"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = p.revokePermissions(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPostgresReadOnlyUserLifecycleAdminGrant(t *testing.T) {
-	// Test if it's created
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	dbu.GrantToAdmin = true
-	p.Database = "readonlytest"
-	p.Schemas = []string{"permtest"}
-	assert.NoError(t, p.createDatabase(context.TODO(), admin))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	readonlyUser := &DatabaseUser{
-		Username:     "readonly",
-		Password:     "123123",
-		AccessType:   ACCESS_TYPE_READONLY,
-		GrantToAdmin: true,
-	}
-
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	createSequence := `CREATE SEQUENCE permtest.test START 1`
-	assert.NoError(t, p.execAsUser(context.TODO(), createSequence, dbu))
-
-	err := p.createUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = p.createUser(context.TODO(), admin, readonlyUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = p.updateUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE permtest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, p.execAsUser(context.TODO(), createTable, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-	selectQuery = "SELECT * FROM permtest.test_2"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-
-	insert = "INSERT INTO permtest.test_1 VALUES (2, 'test-2')"
-	assert.Error(t, p.execAsUser(context.TODO(), insert, readonlyUser))
-	insert = "INSERT INTO permtest.test_2 VALUES (2, 'test-2')"
-	assert.Error(t, p.execAsUser(context.TODO(), insert, readonlyUser))
-
-	update := "UPDATE permtest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), update, readonlyUser))
-	update = "UPDATE permtest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), update, readonlyUser))
-
-	selectQuery = "SELECT nextval('permtest.test');"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-	selectQuery = "SELECT setval('permtest.test', 10);"
-	assert.Error(t, p.execAsUser(context.TODO(), selectQuery, readonlyUser))
-
-	delete := "DELETE FROM permtest.test_1 WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), delete, readonlyUser))
-	delete = "DELETE FROM permtest.test_2 WHERE role_id = 1"
-	assert.Error(t, p.execAsUser(context.TODO(), delete, readonlyUser))
-
-	drop := "DROP TABLE permtest.test_1"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE permtest.test_2"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	drop = "DROP SEQUENCE permtest.test"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = p.revokePermissions(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPostgresReadWriteUserLifecycleAdminGrant(t *testing.T) {
-	// Test if it's created
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	dbu.GrantToAdmin = true
-	p.Database = "readwritetest"
-	p.Schemas = []string{"permtest"}
-	assert.NoError(t, p.createDatabase(context.TODO(), admin))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.setUserPermission(context.TODO(), admin, dbu))
-	readwriteUser := &DatabaseUser{
-		Username:     "readwrite",
-		Password:     "123123",
-		AccessType:   ACCESS_TYPE_READWRITE,
-		GrantToAdmin: true,
-	}
-
-	createSequence := `CREATE SEQUENCE permtest.test START 1`
-	assert.NoError(t, p.execAsUser(context.TODO(), createSequence, dbu))
-
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	err := p.createUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = p.createUser(context.TODO(), admin, readwriteUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = p.updateUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE permtest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, p.execAsUser(context.TODO(), createTable, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO permtest.test_2 VALUES (2, 'test-2')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM permtest.test_1"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-	selectQuery = "SELECT * FROM permtest.test_2"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-
-	insert = "INSERT INTO permtest.test_1 VALUES (3, 'test-3')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, readwriteUser))
-	insert = "INSERT INTO permtest.test_2 VALUES (3, 'test-3')"
-	assert.NoError(t, p.execAsUser(context.TODO(), insert, readwriteUser))
-
-	update := "UPDATE permtest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, readwriteUser))
-	update = "UPDATE permtest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, p.execAsUser(context.TODO(), update, readwriteUser))
-
-	selectQuery = "SELECT nextval('permtest.test');"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-	selectQuery = "SELECT nextval('permtest.test');"
-	assert.NoError(t, p.execAsUser(context.TODO(), selectQuery, readwriteUser))
-
-	delete := "DELETE FROM permtest.test_1 WHERE role_id = 2"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, readwriteUser))
-	delete = "DELETE FROM permtest.test_2 WHERE role_id = 2"
-	assert.NoError(t, p.execAsUser(context.TODO(), delete, readwriteUser))
-
-	drop := "DROP TABLE permtest.test_1"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE permtest.test_2"
-	assert.Error(t, p.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	drop = "DROP SEQUENCE permtest.test"
-	assert.NoError(t, p.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = p.revokePermissions(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPublicSchema(t *testing.T) {
-	p, dbu := testPostgres()
-	p.DropPublicSchema = false
-	assert.NoError(t, p.checkSchemas(context.TODO(), dbu))
-}
-
-func TestDropPublicSchemaFail(t *testing.T) {
-	p, dbu := testPostgres()
-	p.DropPublicSchema = true
-	assert.Error(t, p.checkSchemas(context.TODO(), dbu))
-}
-
-func TestDropPublicSchemaMonitoringTrue(t *testing.T) {
-	p, dbu := testPostgres()
-	admin := getPostgresAdmin()
-	p.Monitoring = true
-	p.DropPublicSchema = true
-	p.dropPublicSchema(context.TODO(), admin)
-	assert.Error(t, p.checkSchemas(context.TODO(), dbu))
-}
-
-func TestDropPublicSchemaMonitoringFalse(t *testing.T) {
-	p, dbu := testPostgres()
-	admin := getPostgresAdmin()
-	p.Monitoring = false
-	p.DropPublicSchema = true
-	p.dropPublicSchema(context.TODO(), admin)
-	assert.NoError(t, p.checkSchemas(context.TODO(), dbu))
-
-	// Schemas is recreated here not to breaks tests
-	p.Schemas = []string{"public"}
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-}
-
-func TestEnableMonitoring(t *testing.T) {
-	p, dbu := testPostgres()
-	admin := getPostgresAdmin()
-	p.Monitoring = true
-	p.enableMonitoring(context.TODO(), admin)
-	p.Extensions = []string{"pg_stat_statements"}
-	assert.NoError(t, p.checkExtensions(context.TODO(), dbu))
-}
-
-func TestPostgresNoExtensions(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	p.Extensions = []string{}
-
-	assert.NoError(t, p.addExtensions(context.TODO(), admin))
-	assert.NoError(t, p.checkExtensions(context.TODO(), dbu))
-}
-
-func TestPostgresAddExtensions(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	p.Extensions = []string{"pgcrypto", "uuid-ossp"}
-
-	assert.Error(t, p.checkExtensions(context.TODO(), dbu))
-	assert.NoError(t, p.addExtensions(context.TODO(), admin))
-	assert.NoError(t, p.checkExtensions(context.TODO(), dbu))
-}
-
-func TestPostgresNoSchemas(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-
-	assert.NoError(t, p.checkSchemas(context.TODO(), dbu))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.checkSchemas(context.TODO(), dbu))
-}
-
-func TestPostgresSchemas(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	p.Schemas = []string{"schema_1", "schema_2", "schema-3"}
-
-	assert.Error(t, p.checkSchemas(context.TODO(), dbu))
-	assert.NoError(t, p.createSchemas(context.TODO(), admin))
-	assert.NoError(t, p.checkSchemas(context.TODO(), dbu))
-}
-
-func TestPostgresDeleteUser(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-
-	err := p.revokePermissions(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteUser(context.TODO(), admin, dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestPostgresTestGetServerVersion(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, _ := testPostgres()
-	got, err := p.GetServerVersion(t.Context(), admin)
-	assert.NoError(t, err)
-	assert.NotEmpty(t, got)
+	t.Run("is idempotent", func(t *testing.T) {
+		p, _ := newPostgres()
+		setupDatabase(t, p)
+		assert.NoError(t, p.createDatabase(t.Context(), admin))
+	})
+
+	t.Run("quotes the name", func(t *testing.T) {
+		p, _ := newPostgres()
+		p.Database = uniqueName() + `" quoted`
+		setupDatabase(t, p)
+		assert.True(t, p.isDbExist(t.Context(), admin))
+	})
+
+	t.Run("copies the template", func(t *testing.T) {
+		template, _ := newPostgres()
+		setupDatabase(t, template)
+		require.NoError(t, template.executeExec(t.Context(), template.Database, "CREATE TABLE from_template (id integer)", admin))
+
+		p, _ := newPostgres()
+		p.Template = template.Database
+		setupDatabase(t, p)
+
+		assert.NoError(t, p.executeExec(t.Context(), p.Database, "SELECT id FROM from_template", admin))
+		assert.Error(t, p.executeExec(t.Context(), p.Database, "SELECT unknown FROM from_template", admin))
+	})
 }
 
 func TestPostgresDeleteDatabase(t *testing.T) {
 	admin := getPostgresAdmin()
-	p, _ := testPostgres()
+	p, _ := newPostgres()
+	require.NoError(t, p.createDatabase(t.Context(), admin))
 
-	err := p.deleteDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = p.deleteDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
+	require.NoError(t, p.deleteDatabase(t.Context(), admin))
+	assert.False(t, p.isDbExist(t.Context(), admin))
+	assert.NoError(t, p.deleteDatabase(t.Context(), admin), "deleting twice")
 }
 
-func TestPostgresGetCredentials(t *testing.T) {
-	p, dbu := testPostgres()
-
-	cred := p.GetCredentials(context.TODO(), dbu)
-	assert.Equal(t, cred.Username, dbu.Username)
-	assert.Equal(t, cred.Name, p.Database)
-	assert.Equal(t, cred.Password, dbu.Password)
-}
-
-func TestPostgresParseAdminCredentials(t *testing.T) {
-	p, _ := testPostgres()
-
-	invalidData := make(map[string][]byte)
-	invalidData["unknownkey"] = []byte("wrong")
-
-	_, err := p.ParseAdminCredentials(context.TODO(), invalidData)
-	assert.Errorf(t, err, "should get error %v", err)
-
-	validData1 := make(map[string][]byte)
-	validData1["user"] = []byte("admin")
-	validData1["password"] = []byte("admin")
-
-	cred, err := p.ParseAdminCredentials(context.TODO(), validData1)
-	assert.NoErrorf(t, err, "expected no error %v", err)
-	assert.Equal(t, string(validData1["user"]), cred.Username, "expect same values")
-	assert.Equal(t, string(validData1["password"]), cred.Password, "expect same values")
-
-	validData2 := make(map[string][]byte)
-	validData2["postgresql-password"] = []byte("passw0rd")
-	cred, err = p.ParseAdminCredentials(context.TODO(), validData2)
-	assert.NoErrorf(t, err, "expected no error %v", err)
-	assert.Equal(t, "postgres", cred.Username, "expect same values")
-	assert.Equal(t, string(validData2["postgresql-password"]), cred.Password, "expect same values")
-
-	validData3 := make(map[string][]byte)
-	validData3["postgresql-postgres-password"] = []byte("passw0rd")
-	cred, err = p.ParseAdminCredentials(context.TODO(), validData3)
-	assert.NoErrorf(t, err, "expected no error %v", err)
-	assert.Equal(t, "postgres", cred.Username, "expect same values")
-	assert.Equal(t, string(validData3["postgresql-postgres-password"]), cred.Password, "expect same values")
-}
-
-func TestPostgresPresentConnectionNoForce(t *testing.T) {
+func TestPostgresDeleteDatabaseWithActiveConnection(t *testing.T) {
 	admin := getPostgresAdmin()
-	p, user := testPostgres()
-	p.Database = "testactiveconnection1"
-	sleepQuery := "SELECT PG_SLEEP(30.0);"
 
-	p.createDatabase(t.Context(), admin)
+	// keepConnectionBusy returns once the user has a running query in the database
+	keepConnectionBusy := func(t *testing.T, p *Postgres, user *DatabaseUser) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			// Fails once the query is canceled or the database is dropped
+			_ = p.execAsUser(context.WithoutCancel(t.Context()), "SELECT pg_sleep(30)", user)
+		}()
 
-	go p.execAsUser(t.Context(), sleepQuery, user)
+		running := "SELECT 1 FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND datname = " + pq.QuoteLiteral(p.Database)
+		require.Eventually(t, func() bool {
+			return p.isRowExist(t.Context(), "postgres", running, admin.Username, admin.Password)
+		}, 10*time.Second, 100*time.Millisecond)
 
-	time.Sleep(5 * time.Second)
-	err := p.deleteDatabase(t.Context(), admin)
-	assert.Error(t, err)
-	assert.ErrorContains(t, err, "is being accessed by other users")
-}
-
-func TestPostgresPresentConnectionForce(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, user := testPostgres()
-	p.Database = "testactiveconnection2"
-	p.ForceDelete = true
-	sleepQuery := "SELECT PG_SLEEP(20.0);"
-
-	p.createDatabase(t.Context(), admin)
-
-	go p.execAsUser(t.Context(), sleepQuery, user)
-	time.Sleep(5 * time.Second)
-	err := p.deleteDatabase(t.Context(), admin)
-	assert.NoError(t, err)
-}
-
-func TestPostgresExecSettingRoleKeepsRoleOnSameConnection(t *testing.T) {
-	admin := getPostgresAdmin()
-	p, _ := testPostgres()
-	ctx := context.TODO()
-
-	role := &DatabaseUser{
-		Username:   "setting_role_target",
-		Password:   "123123",
-		AccessType: ACCESS_TYPE_READONLY,
+		t.Cleanup(func() {
+			// Canceling instead of terminating, so the driver doesn't rerun the query
+			cancel := "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = " + pq.QuoteLiteral(p.Database)
+			assert.NoError(t, p.executeExec(context.WithoutCancel(t.Context()), "postgres", cancel, admin))
+			<-done
+		})
 	}
-	assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
-	assert.NoError(t, p.executeExec(ctx, "postgres", `CREATE ROLE "setting_role_target" LOGIN PASSWORD '123123';`, admin))
-	defer func() {
-		assert.NoError(t, p.executeExec(ctx, "postgres", `DROP ROLE IF EXISTS "setting_role_target";`, admin))
-	}()
 
-	// Fails if the second statement lands on a new connection without the role.
-	query := `DO $$ BEGIN IF current_user <> 'setting_role_target' THEN RAISE EXCEPTION 'role not set on second statement, current_user=%', current_user; END IF; END $$;`
-	err := p.execSettingRole(ctx, "postgres", query, role, admin)
-	assert.NoError(t, err)
+	t.Run("fails without force", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		keepConnectionBusy(t, p, user)
+
+		assert.ErrorContains(t, p.deleteDatabase(t.Context(), admin), "is being accessed by other users")
+	})
+
+	t.Run("succeeds with force", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		p.ForceDelete = true
+		keepConnectionBusy(t, p, user)
+
+		assert.NoError(t, p.deleteDatabase(t.Context(), admin))
+	})
+}
+
+func TestPostgresCreateOrUpdateUser(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("is idempotent", func(t *testing.T) {
+		p, user := newPostgres()
+		setupDatabase(t, p)
+		dropUserOnCleanup(t, p, user)
+
+		require.NoError(t, p.createOrUpdateUser(t.Context(), admin, user))
+		assert.NoError(t, p.createOrUpdateUser(t.Context(), admin, user))
+	})
+
+	t.Run("does not run SQL from the user name", func(t *testing.T) {
+		p, user := newPostgres()
+		canary := uniqueName()
+		user.Username = uniqueName() + `"; CREATE ROLE "` + canary + `" LOGIN; --`
+		setupDatabase(t, p)
+		dropUserOnCleanup(t, p, user)
+
+		assert.NoError(t, p.createOrUpdateUser(t.Context(), admin, user))
+		assert.False(t, p.isUserExist(t.Context(), admin, &DatabaseUser{Username: canary}),
+			"injected statement executed: canary role exists")
+	})
+}
+
+func TestPostgresDeleteUser(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("removes a user without privileges", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		require.NoError(t, p.deleteDatabase(t.Context(), admin))
+
+		require.NoError(t, p.deleteUser(t.Context(), admin, user))
+		assert.False(t, p.isUserExist(t.Context(), admin, user))
+	})
+
+	t.Run("silently keeps a user with privileges", func(t *testing.T) {
+		p, user := setupPostgres(t)
+
+		assert.NoError(t, p.deleteUser(t.Context(), admin, user))
+		assert.True(t, p.isUserExist(t.Context(), admin, user))
+	})
+}
+
+func TestPostgresHandlerLifecycle(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, user := newPostgres()
+
+	require.NoError(t, CreateDatabase(t.Context(), p, admin))
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, DeleteDatabase(ctx, p, admin))
+		assert.NoError(t, DeleteUser(ctx, p, user, admin))
+	})
+
+	require.NoError(t, CreateOrUpdateUser(t.Context(), p, user, admin))
+	assertAllowed(t, p, user, "SELECT 1")
+}
+
+func TestPostgresConnectionValuesAreQuoted(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("database name cannot override the host", func(t *testing.T) {
+		p, _ := newPostgres()
+		err := p.executeExec(t.Context(), "nope host=127.0.0.2", "SELECT 1", admin)
+		assert.ErrorContains(t, err, `database "nope host=127.0.0.2" does not exist`)
+	})
+
+	passwords := map[string]string{
+		"space":        "with space",
+		"single quote": "with'quote",
+		"backslash":    `with\backslash`,
+		"parameter":    "x host=127.0.0.2",
+	}
+	for name, password := range passwords {
+		t.Run("password with "+name, func(t *testing.T) {
+			p, user := newPostgres()
+			user.Password = password
+			setupDatabase(t, p)
+			setupUser(t, p, user)
+
+			assertAllowed(t, p, user, "SELECT 1")
+		})
+	}
+
+	t.Run("user and database name with spaces and quotes", func(t *testing.T) {
+		p, user := newPostgres()
+		p.Database = uniqueName() + ` it's \ here`
+		user.Username = uniqueName() + ` it's \ me`
+		setupDatabase(t, p)
+		setupUser(t, p, user)
+
+		assertAllowed(t, p, user, "SELECT 1")
+	})
+}
+
+func TestPostgresQueryAsUser(t *testing.T) {
+	p, user := setupPostgres(t)
+	requireAllowed(t, p, user,
+		"CREATE TABLE test (id integer PRIMARY KEY, name text)",
+		"INSERT INTO test VALUES (1, 'test')",
+	)
+
+	res, err := p.QueryAsUser(t.Context(), "SELECT name FROM test", user)
+	require.NoError(t, err)
+	assert.Equal(t, "test", res)
+
+	_, err = p.QueryAsUser(t.Context(), "SELECT * FROM test", user)
+	assert.Error(t, err, "a row with several columns can't be scanned into a string")
+}
+
+func TestPostgresMainUserLifecycle(t *testing.T) {
+	p, user := setupPostgres(t, "permtest")
+
+	for _, schema := range []string{"permtest", "public"} {
+		t.Run(schema, func(t *testing.T) {
+			table := schema + ".test_1"
+			requireAllowed(t, p, user, fmt.Sprintf(createTestTable, table))
+			assertAllowed(t, p, user,
+				"INSERT INTO "+table+" VALUES (1, 'test-1')",
+				"SELECT * FROM "+table,
+				"UPDATE "+table+" SET role_name = 'test-1-new' WHERE role_id = 1",
+				"DELETE FROM "+table+" WHERE role_id = 1",
+				"DROP TABLE "+table,
+			)
+		})
+	}
+}
+
+func TestPostgresRestrictedUserLifecycle(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	accessTypes := map[string]struct {
+		accessType string
+		canWrite   bool
+	}{
+		"readonly":  {accessType: ACCESS_TYPE_READONLY, canWrite: false},
+		"readwrite": {accessType: ACCESS_TYPE_READWRITE, canWrite: true},
+	}
+	mainUserGrants := map[string]bool{
+		"with admin grant":    true,
+		"without admin grant": false,
+	}
+
+	for accessName, access := range accessTypes {
+		for grantName, grantToAdmin := range mainUserGrants {
+			t.Run(accessName+" "+grantName, func(t *testing.T) {
+				p, mainUser := newPostgres()
+				mainUser.GrantToAdmin = grantToAdmin
+				p.Schemas = []string{"permtest"}
+				setupDatabase(t, p)
+				require.NoError(t, p.createSchemas(t.Context(), admin))
+				setupUser(t, p, mainUser)
+
+				// Objects created before and after the user, to cover current and default privileges
+				requireAllowed(t, p, mainUser,
+					"CREATE SEQUENCE permtest.test START 1",
+					fmt.Sprintf(createTestTable, "permtest.test_1"),
+				)
+				user := &DatabaseUser{
+					Username:     uniqueName(),
+					Password:     "123123",
+					AccessType:   access.accessType,
+					GrantToAdmin: true,
+				}
+				setupUser(t, p, user)
+				assert.Error(t, p.createUser(t.Context(), admin, user), "creating twice")
+				assert.NoError(t, p.updateUser(t.Context(), admin, user))
+
+				assertDenied(t, p, user, fmt.Sprintf(createTestTable, "permtest.test_2"))
+				requireAllowed(t, p, mainUser, fmt.Sprintf(createTestTable, "permtest.test_2"))
+
+				assertWrite := assertDenied
+				if access.canWrite {
+					assertWrite = assertAllowed
+				}
+
+				for _, table := range []string{"permtest.test_1", "permtest.test_2"} {
+					requireAllowed(t, p, mainUser, "INSERT INTO "+table+" VALUES (1, 'test-1')")
+					assertAllowed(t, p, user, "SELECT * FROM "+table)
+					assertWrite(t, p, user,
+						"INSERT INTO "+table+" VALUES (2, 'test-2')",
+						"UPDATE "+table+" SET role_name = 'test-1-new' WHERE role_id = 1",
+						"DELETE FROM "+table+" WHERE role_id = 2",
+						"TRUNCATE TABLE "+table,
+					)
+					assertDenied(t, p, user, "DROP TABLE "+table)
+				}
+
+				assertAllowed(t, p, user, "SELECT nextval('permtest.test')")
+				assertWrite(t, p, user, "SELECT setval('permtest.test', 10)")
+
+				assert.NoError(t, p.revokePermissions(t.Context(), admin, user))
+				assert.NoError(t, p.deleteUser(t.Context(), admin, user))
+			})
+		}
+	}
 }
 
 func TestPostgresReadOnlyUserLifecycleRDSIAMImpersonateWorkaround(t *testing.T) {
 	admin := getPostgresAdmin()
-	p, dbu := testPostgres()
-	dbu.GrantToAdmin = false
-	p.Database = "rdsiamtest"
+	p, mainUser := newPostgres()
+	mainUser.GrantToAdmin = false
 	p.Schemas = []string{"permtest"}
 	p.RDSIAMImpersonateWorkaround = true
-	ctx := context.TODO()
+	setupDatabase(t, p)
+	require.NoError(t, p.createSchemas(t.Context(), admin))
+	setupUser(t, p, mainUser)
 
-	assert.NoError(t, p.createDatabase(ctx, admin))
-	assert.NoError(t, p.createSchemas(ctx, admin))
-	if p.isUserExist(ctx, admin, dbu) {
-		assert.NoError(t, p.setUserPermission(ctx, admin, dbu))
-	} else {
-		assert.NoError(t, p.createUser(ctx, admin, dbu))
-	}
-	readonlyUser := &DatabaseUser{
-		Username:     "rdsreadonly",
+	user := &DatabaseUser{
+		Username:     uniqueName(),
 		Password:     "123123",
 		AccessType:   ACCESS_TYPE_READONLY,
 		GrantToAdmin: true,
 	}
-
-	assert.NoError(t, p.createUser(ctx, admin, readonlyUser))
-	assert.NoError(t, p.updateUser(ctx, admin, readonlyUser))
+	setupUser(t, p, user)
+	assert.NoError(t, p.updateUser(t.Context(), admin, user))
 
 	// Default privileges from the workaround must apply to new objects.
-	createTable := `CREATE TABLE permtest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, p.execAsUser(ctx, createTable, dbu))
 	insert := "INSERT INTO permtest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, p.execAsUser(ctx, insert, dbu))
-	assert.NoError(t, p.execAsUser(ctx, "SELECT * FROM permtest.test_1", readonlyUser))
-	assert.Error(t, p.execAsUser(ctx, insert, readonlyUser))
+	requireAllowed(t, p, mainUser, fmt.Sprintf(createTestTable, "permtest.test_1"), insert)
+	assertAllowed(t, p, user, "SELECT * FROM permtest.test_1")
+	assertDenied(t, p, user, insert)
 
-	assert.NoError(t, p.revokePermissions(ctx, admin, readonlyUser))
-	assert.NoError(t, p.deleteUser(ctx, admin, readonlyUser))
-	assert.NoError(t, p.deleteDatabase(ctx, admin))
+	assert.NoError(t, p.revokePermissions(t.Context(), admin, user))
+	assert.NoError(t, p.deleteUser(t.Context(), admin, user))
+}
+
+func TestPostgresExecSettingRoleKeepsRoleOnSameConnection(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, role := newPostgres()
+	setupDatabase(t, p)
+	setupUser(t, p, role)
+
+	// Fails if the second statement lands on a new connection without the role.
+	query := fmt.Sprintf(`DO $$ BEGIN IF current_user <> '%s' THEN RAISE EXCEPTION 'role not set on second statement, current_user=%%', current_user; END IF; END $$;`, role.Username)
+	assert.NoError(t, p.execSettingRole(t.Context(), p.Database, query, role, admin))
+}
+
+func TestPostgresPublicSchema(t *testing.T) {
+	cases := map[string]struct {
+		monitoring   bool
+		drop         bool
+		expectExists bool
+	}{
+		"kept":                         {drop: false, expectExists: true},
+		"dropped":                      {drop: true, expectExists: false},
+		"kept because of monitoring":   {drop: true, monitoring: true, expectExists: true},
+		"kept with monitoring enabled": {drop: false, monitoring: true, expectExists: true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, user := setupPostgres(t)
+			p.Monitoring = tc.monitoring
+			if tc.drop {
+				// Errors are ignored, the schema check below shows the outcome
+				_ = p.dropPublicSchema(t.Context(), getPostgresAdmin())
+			}
+
+			// With DropPublicSchema set, checkSchemas fails if the schema is still there
+			p.DropPublicSchema = true
+			err := p.checkSchemas(t.Context(), user)
+			if tc.expectExists {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestPostgresSchemas(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("none requested", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		require.NoError(t, p.createSchemas(t.Context(), admin))
+		assert.NoError(t, p.checkSchemas(t.Context(), user))
+	})
+
+	t.Run("created on request", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		p.Schemas = []string{"schema_1", "schema_2", "schema-3"}
+
+		assert.Error(t, p.checkSchemas(t.Context(), user))
+		require.NoError(t, p.createSchemas(t.Context(), admin))
+		assert.NoError(t, p.checkSchemas(t.Context(), user))
+	})
+}
+
+func TestPostgresExtensions(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("none requested", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		require.NoError(t, p.addExtensions(t.Context(), admin))
+		assert.NoError(t, p.checkExtensions(t.Context(), user))
+	})
+
+	t.Run("added on request", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		p.Extensions = []string{"pgcrypto", "uuid-ossp"}
+
+		assert.Error(t, p.checkExtensions(t.Context(), user))
+		require.NoError(t, p.addExtensions(t.Context(), admin))
+		assert.NoError(t, p.checkExtensions(t.Context(), user))
+	})
+
+	t.Run("added by monitoring", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		p.Monitoring = true
+		require.NoError(t, p.enableMonitoring(t.Context(), admin))
+
+		p.Extensions = []string{"pg_stat_statements"}
+		assert.NoError(t, p.checkExtensions(t.Context(), user))
+	})
+}
+
+func TestPostgresGetServerVersion(t *testing.T) {
+	p, _ := newPostgres()
+	setupDatabase(t, p)
+	got, err := p.GetServerVersion(t.Context(), getPostgresAdmin())
+	require.NoError(t, err)
+	assert.NotEmpty(t, got)
+}
+
+func TestPostgresGetCredentials(t *testing.T) {
+	p, user := newPostgres()
+
+	assert.Equal(t, Credentials{
+		Name:     p.Database,
+		Username: user.Username,
+		Password: user.Password,
+	}, p.GetCredentials(t.Context(), user))
+}
+
+func TestPostgresParseAdminCredentials(t *testing.T) {
+	cases := map[string]struct {
+		data     map[string][]byte
+		expected *DatabaseUser
+	}{
+		"unknown key": {
+			data: map[string][]byte{"unknownkey": []byte("wrong")},
+		},
+		"user and password": {
+			data:     map[string][]byte{"user": []byte("admin"), "password": []byte("secret")},
+			expected: &DatabaseUser{Username: "admin", Password: "secret"},
+		},
+		"postgresql-password": {
+			data:     map[string][]byte{"postgresql-password": []byte("passw0rd")},
+			expected: &DatabaseUser{Username: "postgres", Password: "passw0rd"},
+		},
+		"postgresql-postgres-password": {
+			data:     map[string][]byte{"postgresql-postgres-password": []byte("passw0rd")},
+			expected: &DatabaseUser{Username: "postgres", Password: "passw0rd"},
+		},
+	}
+
+	p, _ := newPostgres()
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got, err := p.ParseAdminCredentials(t.Context(), tc.data)
+			if tc.expected == nil {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected.Username, got.Username)
+			assert.Equal(t, tc.expected.Password, got.Password)
+		})
+	}
 }
