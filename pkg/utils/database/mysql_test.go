@@ -18,96 +18,475 @@ package database
 
 import (
 	"context"
-	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/db-operator/db-operator/v2/pkg/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func testMysql() (*Mysql, *DatabaseUser) {
-	return &Mysql{"local", test.GetMysqlHost(), test.GetMysqlPort(), "testdb", false, false}, &DatabaseUser{Username: "testuser", Password: "testpwd", AccessType: ACCESS_TYPE_MAINUSER}
+func getMysqlAdmin() *DatabaseUser {
+	return &DatabaseUser{Username: "root", Password: test.GetMysqlAdminPassword()}
 }
 
-func getMysqlAdmin() *DatabaseUser {
-	return &DatabaseUser{
-		Username: "root",
-		Password: test.GetMysqlAdminPassword(),
+// newMysql returns a config with a unique database and main user, neither of which exists yet.
+func newMysql() (*Mysql, *DatabaseUser) {
+	mainUser := &DatabaseUser{Username: uniqueName(), Password: "testpassword", AccessType: ACCESS_TYPE_MAINUSER}
+	return &Mysql{
+		Backend:  "local",
+		Host:     test.GetMysqlHost(),
+		Port:     test.GetMysqlPort(),
+		Database: uniqueName(),
+	}, mainUser
+}
+
+func setupMysqlDatabase(t *testing.T, m *Mysql) {
+	t.Helper()
+	require.NoError(t, m.createDatabase(t.Context(), getMysqlAdmin()))
+	database := *m
+	t.Cleanup(func() {
+		// t.Context() is already canceled during cleanup
+		assert.NoError(t, database.deleteDatabase(context.WithoutCancel(t.Context()), getMysqlAdmin()))
+	})
+}
+
+func dropMysqlUserOnCleanup(t *testing.T, m *Mysql, user *DatabaseUser) {
+	t.Helper()
+	t.Cleanup(func() {
+		assert.NoError(t, m.deleteUser(context.WithoutCancel(t.Context()), getMysqlAdmin(), user))
+	})
+}
+
+func setupMysqlUser(t *testing.T, m *Mysql, user *DatabaseUser) {
+	t.Helper()
+	dropMysqlUserOnCleanup(t, m, user)
+	require.NoError(t, m.createUser(t.Context(), getMysqlAdmin(), user))
+}
+
+// setupMysql creates a database with its main user.
+func setupMysql(t *testing.T) (*Mysql, *DatabaseUser) {
+	t.Helper()
+	m, mainUser := newMysql()
+	setupMysqlDatabase(t, m)
+	setupMysqlUser(t, m, mainUser)
+	return m, mainUser
+}
+
+// setupBystander creates a user that has no access to anything.
+func setupBystander(t *testing.T, m *Mysql) *DatabaseUser {
+	t.Helper()
+	other, _ := newMysql()
+	setupMysqlDatabase(t, other)
+	bystander := &DatabaseUser{Username: uniqueName(), Password: "testpassword", AccessType: ACCESS_TYPE_READONLY}
+	setupMysqlUser(t, other, bystander)
+	return bystander
+}
+
+func setupMysqlRole(t *testing.T, m *Mysql) string {
+	t.Helper()
+	role := uniqueName()
+	require.NoError(t, m.executeQuery(t.Context(), "CREATE ROLE "+role, getMysqlAdmin()))
+	t.Cleanup(func() {
+		assert.NoError(t, m.executeQuery(context.WithoutCancel(t.Context()), "DROP ROLE "+role, getMysqlAdmin()))
+	})
+	return role
+}
+
+func hasRole(t *testing.T, m *Mysql, user *DatabaseUser, role string) bool {
+	t.Helper()
+	query := "SELECT 1 FROM mysql.roles_mapping WHERE User = '" + user.Username + "' AND Role = '" + role + "'"
+	return m.isRowExist(t.Context(), query, getMysqlAdmin())
+}
+
+// appendSQLMode changes the mode of all new connections until the test ends.
+func appendSQLMode(t *testing.T, m *Mysql, mode string) {
+	t.Helper()
+	admin := getMysqlAdmin()
+	db, err := m.getDbConn(t.Context(), admin.Username, admin.Password)
+	require.NoError(t, err)
+	defer db.Close()
+
+	var previous string
+	require.NoError(t, db.QueryRow("SELECT @@GLOBAL.sql_mode").Scan(&previous))
+	_, err = db.Exec("SET GLOBAL sql_mode = ?", previous+","+mode)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		restore := "SET GLOBAL sql_mode = '" + previous + "'"
+		assert.NoError(t, m.executeQuery(context.WithoutCancel(t.Context()), restore, admin))
+	})
+}
+
+func assertMysqlAllowed(t *testing.T, m *Mysql, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.NoError(t, m.execAsUser(t.Context(), query, user), query)
+	}
+}
+
+func assertMysqlDenied(t *testing.T, m *Mysql, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.Error(t, m.execAsUser(t.Context(), query, user), query)
+	}
+}
+
+func TestMysqlExecuteQuery(t *testing.T) {
+	m, _ := newMysql()
+	admin := getMysqlAdmin()
+
+	assert.NoError(t, m.executeQuery(t.Context(), "SELECT 1", admin))
+	assert.Error(t, m.executeQuery(t.Context(), "SELECT * FROM missing.missing", admin))
+
+	admin.Password = "wrongpass"
+	assert.Error(t, m.executeQuery(t.Context(), "SELECT 1", admin))
+}
+
+func TestMysqlCreateAndDeleteDatabase(t *testing.T) {
+	admin := getMysqlAdmin()
+
+	for name, suffix := range map[string]string{
+		"plain":        "",
+		"backtick":     "` quoted",
+		"single quote": "' quoted",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, user := newMysql()
+			m.Database += suffix
+			require.NoError(t, m.createDatabase(t.Context(), admin))
+			assert.NoError(t, m.createDatabase(t.Context(), admin), "creating twice")
+			setupMysqlUser(t, m, user)
+			assert.NoError(t, m.CheckStatus(t.Context(), user))
+
+			require.NoError(t, m.deleteDatabase(t.Context(), admin))
+			assert.Error(t, m.CheckStatus(t.Context(), user))
+			assert.NoError(t, m.deleteDatabase(t.Context(), admin), "deleting twice")
+		})
 	}
 }
 
 func TestMysqlCheckStatus(t *testing.T) {
-	m, dbu := testMysql()
-	admin := getMysqlAdmin()
-	assert.Error(t, m.CheckStatus(context.TODO(), dbu))
+	m, user := setupMysql(t)
+	assert.NoError(t, m.CheckStatus(t.Context(), user))
 
-	m.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.Error(t, m.CheckStatus(context.TODO(), dbu))
+	wrongPassword := *user
+	wrongPassword.Password = "wrongpass"
+	assert.Error(t, m.CheckStatus(t.Context(), &wrongPassword))
 
-	m.createDatabase(context.TODO(), admin)
-	assert.NoError(t, m.CheckStatus(context.TODO(), dbu))
+	missing := *m
+	missing.Database = uniqueName()
+	assert.Error(t, missing.CheckStatus(t.Context(), user))
 
-	m.deleteDatabase(context.TODO(), admin)
-	assert.Error(t, m.CheckStatus(context.TODO(), dbu))
-
-	m.deleteUser(context.TODO(), admin, dbu)
-	assert.Error(t, m.CheckStatus(context.TODO(), dbu))
-
-	m.Backend = "google"
-	assert.Error(t, m.CheckStatus(context.TODO(), dbu))
-}
-
-func TestMysqlExecuteQuery(t *testing.T) {
-	testquery := "SELECT 1;"
-	m, _ := testMysql()
-	admin := getMysqlAdmin()
-	assert.NoError(t, m.executeQuery(context.TODO(), testquery, admin))
-
-	admin.Password = "wrongpass"
-	assert.Error(t, m.executeQuery(context.TODO(), testquery, admin))
-}
-
-func TestMysqlCreateDatabase(t *testing.T) {
-	admin := getMysqlAdmin()
-	m, _ := testMysql()
-
-	err := m.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	err = m.createDatabase(context.TODO(), admin)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	db, _ := m.getDbConn(context.TODO(), admin.Username, admin.Password)
-	defer db.Close()
-	check := fmt.Sprintf("USE %s", m.Database)
-	_, err = db.Exec(check)
-	assert.NoError(t, err)
+	google := *m
+	google.Backend = "google"
+	assert.Error(t, google.CheckStatus(t.Context(), user))
 }
 
 func TestMysqlCreateOrUpdateUser(t *testing.T) {
 	admin := getMysqlAdmin()
-	m, dbu := testMysql()
 
-	err := m.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoError(t, err)
+	t.Run("creates and then changes the password", func(t *testing.T) {
+		m, user := newMysql()
+		setupMysqlDatabase(t, m)
+		dropMysqlUserOnCleanup(t, m, user)
 
-	err = m.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoError(t, err)
+		require.NoError(t, m.createOrUpdateUser(t.Context(), admin, user))
+		old := *user
+		user.Password = "changed"
+		require.NoError(t, m.createOrUpdateUser(t.Context(), admin, user))
 
-	assert.Equal(t, true, m.isUserExist(context.TODO(), admin, dbu))
+		assertMysqlAllowed(t, m, user, "SELECT 1")
+		assertMysqlDenied(t, m, &old, "SELECT 1")
+	})
 
-	// A user name containing SQL syntax must be quoted as a single identifier
-	// or literal: the injected statement must not run with the admin credentials.
-	assert.NoError(t, m.executeQuery(context.TODO(), "DROP USER IF EXISTS 'injection-canary'@'%'", admin))
-	dbu.Username = `testuser'; CREATE USER 'injection-canary'@'%' IDENTIFIED BY 'pwned'; -- `
+	t.Run("refuses to create twice or update a missing user", func(t *testing.T) {
+		m, user := setupMysql(t)
+		assert.ErrorContains(t, m.createUser(t.Context(), admin, user), "already exists")
 
-	err = m.createOrUpdateUser(context.TODO(), admin, dbu)
-	assert.NoError(t, err)
-	canary := "SELECT User FROM mysql.user WHERE user='injection-canary';"
-	assert.False(t, m.isRowExist(context.TODO(), canary, admin), "injected statement executed: canary user exists")
+		missing := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: ACCESS_TYPE_READONLY}
+		assert.ErrorContains(t, m.updateUser(t.Context(), admin, missing), "doesn't exist")
+	})
 
-	assert.NoError(t, m.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, m.executeQuery(context.TODO(), "DROP USER IF EXISTS 'injection-canary'@'%'", admin))
+	t.Run("unknown access type", func(t *testing.T) {
+		m, user := newMysql()
+		user.AccessType = "unknown"
+		dropMysqlUserOnCleanup(t, m, user)
+
+		assert.ErrorContains(t, m.createUser(t.Context(), admin, user), "unknown access type")
+		assert.ErrorContains(t, m.createOrUpdateUser(t.Context(), admin, user), "unknown access type")
+	})
+}
+
+func TestMysqlPermissions(t *testing.T) {
+	admin := getMysqlAdmin()
+
+	for accessType, canWrite := range map[string]bool{
+		ACCESS_TYPE_READONLY:  false,
+		ACCESS_TYPE_READWRITE: true,
+	} {
+		t.Run(accessType, func(t *testing.T) {
+			m, mainUser := setupMysql(t)
+			user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: accessType}
+			setupMysqlUser(t, m, user)
+
+			// Tables created after the user was, are covered as well
+			table := m.Database + ".test"
+			assertMysqlAllowed(t, m, mainUser, "CREATE TABLE "+table+" (id int)")
+			assertMysqlAllowed(t, m, user, "SELECT * FROM "+table)
+			assertMysqlDenied(t, m, user, "CREATE TABLE "+m.Database+".other (id int)", "DROP TABLE "+table)
+
+			check := assertMysqlDenied
+			if canWrite {
+				check = assertMysqlAllowed
+			}
+			check(t, m, user,
+				"INSERT INTO "+table+" VALUES (1)",
+				"UPDATE "+table+" SET id = 2",
+				"DELETE FROM "+table,
+			)
+		})
+	}
+
+	t.Run("extra privileges", func(t *testing.T) {
+		m, user := setupMysql(t)
+		role := setupMysqlRole(t, m)
+		user.ExtraPrivileges = []string{role}
+
+		require.NoError(t, m.setUserPermission(t.Context(), admin, user))
+		assert.True(t, hasRole(t, m, user, role))
+		assert.NoError(t, m.revokePermissions(t.Context(), admin, user))
+	})
+
+	t.Run("unknown extra privilege", func(t *testing.T) {
+		m, user := setupMysql(t)
+		user.ExtraPrivileges = []string{uniqueName()}
+
+		assert.Error(t, m.setUserPermission(t.Context(), admin, user))
+	})
+
+	t.Run("without grant privileges", func(t *testing.T) {
+		m, user := setupMysql(t)
+		unprivileged := setupBystander(t, m)
+
+		for _, accessType := range []string{ACCESS_TYPE_MAINUSER, ACCESS_TYPE_READONLY, ACCESS_TYPE_READWRITE} {
+			user.AccessType = accessType
+			assert.Error(t, m.setUserPermission(t.Context(), unprivileged, user), accessType)
+		}
+		assert.Error(t, m.createDatabase(t.Context(), unprivileged))
+	})
+}
+
+func TestMysqlDeleteUser(t *testing.T) {
+	admin := getMysqlAdmin()
+	m, user := setupMysql(t)
+
+	require.NoError(t, m.deleteUser(t.Context(), admin, user))
+	assert.False(t, m.isUserExist(t.Context(), admin, user))
+	assert.NoError(t, m.deleteUser(t.Context(), admin, user), "deleting twice")
+}
+
+func TestMysqlPasswordsAreQuoted(t *testing.T) {
+	passwords := map[string]string{
+		"space":            "with space",
+		"single quote":     "with'quote",
+		"double quote":     `with"quote`,
+		"backslash":        `with\backslash`,
+		"trailing slash":   `trailing\`,
+		"DSN delimiters":   "p@ss:w/rd?tls=false",
+		"escaped SQL":      `\', canary #`,
+		"statement ending": "'; --",
+	}
+
+	for _, mode := range []string{"default", "NO_BACKSLASH_ESCAPES"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode != "default" {
+				m, _ := newMysql()
+				appendSQLMode(t, m, mode)
+			}
+			for name, password := range passwords {
+				t.Run(name, func(t *testing.T) {
+					m, user := newMysql()
+					user.Password = password
+					setupMysqlDatabase(t, m)
+					setupMysqlUser(t, m, user)
+					assertMysqlAllowed(t, m, user, "SELECT 1")
+
+					require.NoError(t, m.updateUser(t.Context(), getMysqlAdmin(), user))
+					assertMysqlAllowed(t, m, user, "SELECT 1")
+				})
+			}
+		})
+	}
+}
+
+// Stacked statements are disabled in the driver, so each payload extends a single statement.
+func TestMysqlDoesNotRunInjectedSQL(t *testing.T) {
+	admin := getMysqlAdmin()
+
+	for _, mode := range []string{"default", "NO_BACKSLASH_ESCAPES"} {
+		t.Run("password can't add an account in "+mode+" mode", func(t *testing.T) {
+			m, user := newMysql()
+			if mode != "default" {
+				appendSQLMode(t, m, mode)
+			}
+			canary := &DatabaseUser{Username: uniqueName()}
+			dropMysqlUserOnCleanup(t, m, canary)
+			user.Password = "', " + canary.Username + " #"
+			setupMysqlDatabase(t, m)
+			setupMysqlUser(t, m, user)
+
+			assert.False(t, m.isUserExist(t.Context(), admin, canary), "injected account exists")
+		})
+	}
+
+	t.Run("user name can't grant access to another user", func(t *testing.T) {
+		m, user := newMysql()
+		setupMysqlDatabase(t, m)
+		bystander := setupBystander(t, m)
+		user.Username += "'@'%', '" + bystander.Username
+		dropMysqlUserOnCleanup(t, m, user)
+
+		assert.NoError(t, m.createOrUpdateUser(t.Context(), admin, user))
+		assertMysqlDenied(t, m, bystander, "USE "+m.Database)
+	})
+
+	t.Run("database name can't grant access to another database", func(t *testing.T) {
+		m, user := setupMysql(t)
+		bystander := setupBystander(t, m)
+		malicious := *m
+		malicious.Database = m.Database + "`.* TO '" + bystander.Username + "'@'%' #"
+
+		_ = malicious.setUserPermission(t.Context(), admin, user)
+		assertMysqlDenied(t, m, bystander, "USE "+m.Database)
+	})
+
+	t.Run("extra privilege can't grant a role to another user", func(t *testing.T) {
+		m, user := setupMysql(t)
+		bystander := setupBystander(t, m)
+		role := setupMysqlRole(t, m)
+		user.ExtraPrivileges = []string{role + `" TO "` + bystander.Username + `" #`}
+
+		assert.Error(t, m.setUserPermission(t.Context(), admin, user))
+		assert.False(t, hasRole(t, m, bystander, role), "injected grant was executed")
+	})
+}
+
+func TestMysqlHandlerLifecycle(t *testing.T) {
+	admin := getMysqlAdmin()
+	m, user := newMysql()
+
+	require.NoError(t, CreateDatabase(t.Context(), m, admin))
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, DeleteDatabase(ctx, m, admin))
+		assert.NoError(t, DeleteUser(ctx, m, user, admin))
+	})
+
+	require.NoError(t, CreateOrUpdateUser(t.Context(), m, user, admin))
+	assertMysqlAllowed(t, m, user, "SELECT 1")
+}
+
+func TestMysqlQueryAsUser(t *testing.T) {
+	m, user := setupMysql(t)
+	table := m.Database + ".test"
+	assertMysqlAllowed(t, m, user,
+		"CREATE TABLE "+table+" (id int, name varchar(255))",
+		"INSERT INTO "+table+" VALUES (1, 'test')",
+	)
+
+	res, err := m.QueryAsUser(t.Context(), "SELECT name FROM "+table, user)
+	require.NoError(t, err)
+	assert.Equal(t, "test", res)
+
+	_, err = m.QueryAsUser(t.Context(), "SELECT * FROM "+table, user)
+	assert.Error(t, err, "a row with several columns can't be scanned into a string")
+}
+
+func TestMysqlList(t *testing.T) {
+	m, user := setupMysql(t)
+
+	databases, err := m.ListDatabases(t.Context(), getMysqlAdmin())
+	require.NoError(t, err)
+	assert.Contains(t, databases, m.Database)
+
+	users, err := m.ListUsers(t.Context(), getMysqlAdmin())
+	require.NoError(t, err)
+	assert.Contains(t, users, user.Username)
+}
+
+func TestMysqlUnreachableServer(t *testing.T) {
+	m, user := newMysql()
+	m.Port = 1
+	admin := getMysqlAdmin()
+
+	assert.Error(t, m.createDatabase(t.Context(), admin))
+	assert.Error(t, m.createOrUpdateUser(t.Context(), admin, user))
+	assert.False(t, m.isUserExist(t.Context(), admin, user))
+	assert.Error(t, m.execAsUser(t.Context(), "SELECT 1", user))
+	_, err := m.QueryAsUser(t.Context(), "SELECT 1", user)
+	assert.Error(t, err)
+	_, err = m.GetServerVersion(t.Context(), admin)
+	assert.Error(t, err)
+	_, err = m.ListDatabases(t.Context(), admin)
+	assert.Error(t, err)
+	_, err = m.ListUsers(t.Context(), admin)
+	assert.Error(t, err)
+}
+
+func TestMysqlGetServerVersion(t *testing.T) {
+	m, _ := newMysql()
+
+	version, err := m.GetServerVersion(t.Context(), getMysqlAdmin())
+	require.NoError(t, err)
+	assert.True(t, strings.Contains(version, "."), version)
+}
+
+func TestMysqlGetCredentials(t *testing.T) {
+	m, user := newMysql()
+
+	assert.Equal(t, Credentials{Name: m.Database, Username: user.Username, Password: user.Password},
+		m.GetCredentials(t.Context(), user))
+	assert.Equal(t, DatabaseAddress{Host: m.Host, Port: m.Port}, m.GetDatabaseAddress(t.Context()))
+}
+
+func TestMysqlSSLMode(t *testing.T) {
+	for expected, m := range map[string]Mysql{
+		"false":       {},
+		"true":        {SSLEnabled: true},
+		"skip-verify": {SSLEnabled: true, SkipCAVerify: true},
+	} {
+		assert.Equal(t, expected, m.sslMode())
+	}
+}
+
+func TestMysqlParseAdminCredentials(t *testing.T) {
+	m, _ := newMysql()
+
+	for name, testCase := range map[string]struct {
+		data     map[string][]byte
+		expected *DatabaseUser
+	}{
+		"user and password": {
+			data:     map[string][]byte{"user": []byte("admin"), "password": []byte("secret")},
+			expected: &DatabaseUser{Username: "admin", Password: "secret"},
+		},
+		"mysql-root-password": {
+			data:     map[string][]byte{"mysql-root-password": []byte("secret")},
+			expected: &DatabaseUser{Username: "root", Password: "secret"},
+		},
+		"no password": {data: map[string][]byte{"unknown": []byte("wrong")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			admin, err := m.ParseAdminCredentials(t.Context(), testCase.data)
+			if testCase.expected == nil {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, admin)
+		})
+	}
 }
 
 func TestUnitMysqlQuoting(t *testing.T) {
@@ -117,285 +496,4 @@ func TestUnitMysqlQuoting(t *testing.T) {
 	assert.Equal(t, `'use''r'`, mysqlQuoteLiteral("use'r"))
 	assert.Equal(t, `'use\\r'`, mysqlQuoteLiteral(`use\r`))
 	assert.Equal(t, `'use\\''@x'`, mysqlQuoteLiteral(`use\'@x`))
-}
-
-func TestMysqlQueryAsUser(t *testing.T) {
-	m, dbu := testMysql()
-
-	if err := m.execAsUser(context.TODO(), "CREATE TABLE testdb.test (id int, name varchar(255))", dbu); err != nil {
-		t.Error(err)
-	}
-	if err := m.execAsUser(context.TODO(), "INSERT INTO testdb.test VALUES (1, 'test')", dbu); err != nil {
-		t.Error(err)
-	}
-
-	res, err := m.QueryAsUser(context.TODO(), "SELECT name FROM testdb.test", dbu)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-	assert.Equal(t, "test", res)
-
-	_, err = m.QueryAsUser(context.TODO(), "SELECT * FROM testdb.test", dbu)
-	assert.Error(t, err)
-
-	if err := m.execAsUser(context.TODO(), "DROP TABLE testdb.test", dbu); err != nil {
-		t.Error(err)
-	}
-}
-
-func TestMysqlMainUserLifecycle(t *testing.T) {
-	// Test if it's created
-	admin := getMysqlAdmin()
-	m, dbu := testMysql()
-	m.Database = "maintest"
-	assert.NoError(t, m.createDatabase(context.TODO(), admin))
-	assert.NoError(t, m.setUserPermission(context.TODO(), admin, dbu))
-
-	createTable := `CREATE TABLE maintest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, m.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO maintest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM maintest.test_1"
-	assert.NoError(t, m.execAsUser(context.TODO(), selectQuery, dbu))
-
-	insert = "INSERT INTO maintest.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-
-	update := "UPDATE maintest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, m.execAsUser(context.TODO(), update, dbu))
-
-	delete := "DELETE FROM maintest.test_1 WHERE role_id = 1"
-	assert.NoError(t, m.execAsUser(context.TODO(), delete, dbu))
-
-	drop := "DROP TABLE maintest.test_1"
-	assert.NoError(t, m.execAsUser(context.TODO(), drop, dbu))
-}
-
-func TestMysqlReadOnlyUserLifecycle(t *testing.T) {
-	// Test if it's created
-	admin := getMysqlAdmin()
-	m, dbu := testMysql()
-	m.Database = "readonlytest"
-	assert.NoError(t, m.createDatabase(context.TODO(), admin))
-	assert.NoError(t, m.setUserPermission(context.TODO(), admin, dbu))
-	readonlyUser := &DatabaseUser{
-		Username:   "readonly",
-		Password:   "123123",
-		AccessType: ACCESS_TYPE_READONLY,
-	}
-
-	createTable := `CREATE TABLE readonlytest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, m.execAsUser(context.TODO(), createTable, dbu))
-
-	err := m.createUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = m.createUser(context.TODO(), admin, readonlyUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = m.updateUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE readonlytest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, m.execAsUser(context.TODO(), createTable, readonlyUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO readonlytest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO readonlytest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM readonlytest.test_1"
-	assert.NoError(t, m.execAsUser(context.TODO(), selectQuery, readonlyUser))
-	selectQuery = "SELECT * FROM readonlytest.test_2"
-	assert.NoError(t, m.execAsUser(context.TODO(), selectQuery, readonlyUser))
-
-	insert = "INSERT INTO readonlytest.test_1 VALUES (2, 'test-2')"
-	assert.Error(t, m.execAsUser(context.TODO(), insert, readonlyUser))
-	insert = "INSERT INTO readonlytest.test_2 VALUES (2, 'test-2')"
-	assert.Error(t, m.execAsUser(context.TODO(), insert, readonlyUser))
-
-	update := "UPDATE readonlytest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, m.execAsUser(context.TODO(), update, readonlyUser))
-	update = "UPDATE readonlytest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.Error(t, m.execAsUser(context.TODO(), update, readonlyUser))
-
-	delete := "DELETE FROM readonlytest.test_1 WHERE role_id = 1"
-	assert.Error(t, m.execAsUser(context.TODO(), delete, readonlyUser))
-	delete = "DELETE FROM readonlytest.test_2 WHERE role_id = 1"
-	assert.Error(t, m.execAsUser(context.TODO(), delete, readonlyUser))
-
-	drop := "DROP TABLE readonlytest.test_1"
-	assert.Error(t, m.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE readonlytest.test_2"
-	assert.Error(t, m.execAsUser(context.TODO(), drop, readonlyUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = m.deleteUser(context.TODO(), admin, readonlyUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestMysqlReadWriteUserLifecycle(t *testing.T) {
-	// Test if it's created
-	admin := getMysqlAdmin()
-	m, dbu := testMysql()
-	m.Database = "readwritetest"
-	assert.NoError(t, m.createDatabase(context.TODO(), admin))
-	assert.NoError(t, m.setUserPermission(context.TODO(), admin, dbu))
-	readwriteUser := &DatabaseUser{
-		Username:   "readwrite",
-		Password:   "123123",
-		AccessType: ACCESS_TYPE_READWRITE,
-	}
-
-	createTable := `CREATE TABLE readwritetest.test_1 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.NoError(t, m.execAsUser(context.TODO(), createTable, dbu))
-
-	err := m.createUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it can't be created again
-	err = m.createUser(context.TODO(), admin, readwriteUser)
-	assert.Error(t, err, "Was expecting an error")
-
-	// Test that it can be updated
-	err = m.updateUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-
-	// Test that it has only readonly access to current objects
-	createTable = `CREATE TABLE readwritetest.test_2 (
-		role_id serial PRIMARY KEY,
-		role_name VARCHAR (255) UNIQUE NOT NULL
-	  );`
-	assert.Error(t, m.execAsUser(context.TODO(), createTable, readwriteUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), createTable, dbu))
-
-	insert := "INSERT INTO readwritetest.test_1 VALUES (1, 'test-1')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO readwritetest.test_2 VALUES (1, 'test-1')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO readwritetest.test_1 VALUES (2, 'test-2')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-	insert = "INSERT INTO readwritetest.test_2 VALUES (2, 'test-2')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, dbu))
-
-	selectQuery := "SELECT * FROM readwritetest.test_1"
-	assert.NoError(t, m.execAsUser(context.TODO(), selectQuery, readwriteUser))
-	selectQuery = "SELECT * FROM readwritetest.test_2"
-	assert.NoError(t, m.execAsUser(context.TODO(), selectQuery, readwriteUser))
-
-	insert = "INSERT INTO readwritetest.test_1 VALUES (3, 'test-3')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, readwriteUser))
-	insert = "INSERT INTO readwritetest.test_2 VALUES (3, 'test-3')"
-	assert.NoError(t, m.execAsUser(context.TODO(), insert, readwriteUser))
-
-	update := "UPDATE readwritetest.test_1 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, m.execAsUser(context.TODO(), update, readwriteUser))
-	update = "UPDATE readwritetest.test_2 SET role_name = 'test-1-new' WHERE role_id = 1"
-	assert.NoError(t, m.execAsUser(context.TODO(), update, readwriteUser))
-
-	delete := "DELETE FROM readwritetest.test_1 WHERE role_id = 2"
-	assert.NoError(t, m.execAsUser(context.TODO(), delete, readwriteUser))
-	delete = "DELETE FROM readwritetest.test_2 WHERE role_id = 2"
-	assert.NoError(t, m.execAsUser(context.TODO(), delete, readwriteUser))
-
-	drop := "DROP TABLE readwritetest.test_1"
-	assert.Error(t, m.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), drop, dbu))
-	drop = "DROP TABLE readwritetest.test_2"
-	assert.Error(t, m.execAsUser(context.TODO(), drop, readwriteUser))
-	assert.NoError(t, m.execAsUser(context.TODO(), drop, dbu))
-
-	// Test that it can be removed
-	err = m.deleteUser(context.TODO(), admin, readwriteUser)
-	assert.NoErrorf(t, err, "Unexpected error %v", err)
-}
-
-func TestMysqlDeleteUser(t *testing.T) {
-	admin := getMysqlAdmin()
-	m, dbu := testMysql()
-
-	err := m.deleteUser(context.TODO(), admin, dbu)
-	assert.NoError(t, err)
-
-	err = m.deleteUser(context.TODO(), admin, dbu)
-	assert.NoError(t, err)
-	assert.Equal(t, false, m.isUserExist(context.TODO(), admin, dbu))
-}
-
-func TestMysqlDeleteDatabase(t *testing.T) {
-	admin := getMysqlAdmin()
-	m, _ := testMysql()
-
-	err := m.deleteDatabase(context.TODO(), admin)
-	assert.NoError(t, err)
-
-	err = m.deleteDatabase(context.TODO(), admin)
-	assert.NoError(t, err)
-
-	db, _ := m.getDbConn(context.TODO(), admin.Username, admin.Password)
-	defer db.Close()
-	check := fmt.Sprintf("USE %s", m.Database)
-	_, err = db.Exec(check)
-	assert.Error(t, err)
-}
-
-func TestMysqlGetCredentials(t *testing.T) {
-	m, dbu := testMysql()
-
-	cred := m.GetCredentials(context.TODO(), dbu)
-	assert.Equal(t, cred.Username, dbu.Username)
-	assert.Equal(t, cred.Name, m.Database)
-	assert.Equal(t, cred.Password, dbu.Password)
-}
-
-func TestMysqlParseAdminCredentials(t *testing.T) {
-	m, _ := testMysql()
-
-	invalidData := make(map[string][]byte)
-	invalidData["unknownkey"] = []byte("wrong")
-
-	_, err := m.ParseAdminCredentials(context.TODO(), invalidData)
-	assert.Errorf(t, err, "should get error %v", err)
-
-	validData1 := make(map[string][]byte)
-	validData1["user"] = []byte("admin")
-	validData1["password"] = []byte("admin")
-
-	cred, err := m.ParseAdminCredentials(context.TODO(), validData1)
-	assert.NoErrorf(t, err, "expected no error %v", err)
-	assert.Equal(t, string(validData1["user"]), cred.Username, "expect same values")
-	assert.Equal(t, string(validData1["password"]), cred.Password, "expect same values")
-
-	validData2 := make(map[string][]byte)
-	validData2["mysql-root-password"] = []byte("passw0rd")
-	cred, err = m.ParseAdminCredentials(context.TODO(), validData2)
-	assert.NoErrorf(t, err, "expected no error %v", err)
-	assert.Equal(t, "root", cred.Username, "expect same values")
-	assert.Equal(t, string(validData2["mysql-root-password"]), cred.Password, "expect same values")
-}
-
-func TestMysqlGetServerVersion(t *testing.T) {
-	admin := getMysqlAdmin()
-	m, _ := testMysql()
-	got, err := m.GetServerVersion(t.Context(), admin)
-	assert.NoError(t, err)
-	assert.NotEmpty(t, got)
 }
