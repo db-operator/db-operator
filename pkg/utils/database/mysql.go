@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -46,16 +47,19 @@ type Mysql struct {
 
 const mysqlDefaultSSLMode = "preferred"
 
+// mysqlQuoteLiteral escapes backslashes, so the sessions must treat them as escapes.
+const mysqlSessionSQLMode = "REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', '')"
+
 // mysqlQuoteIdentifier quotes a MySQL identifier (database, user, role, ...)
 // with backticks, doubling embedded backticks.
 func mysqlQuoteIdentifier(s string) string {
 	return "`" + strings.ReplaceAll(s, "`", "``") + "`"
 }
 
-// mysqlQuoteLiteral quotes a MySQL string literal, escaping backslashes and
-// single quotes.
+// mysqlQuoteLiteral quotes a MySQL string literal. Quotes are doubled, because
+// a backslash doesn't escape them on NO_BACKSLASH_ESCAPES servers.
 func mysqlQuoteLiteral(s string) string {
-	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(s) + "'"
 }
 
 // Internal helpers, these functions are not part for the `Database` interface
@@ -90,7 +94,7 @@ func (m Mysql) getDbConn(ctx context.Context, user, password string) (*sql.DB, e
 			return db, err
 		}
 	default:
-		dataSourceName := fmt.Sprintf("%s:%s@tcp(%s:%d)/?tls=%s", user, password, m.Host, m.Port, m.sslMode())
+		dataSourceName := fmt.Sprintf("%s:%s@tcp(%s:%d)/?tls=%s&sql_mode=%s", user, password, m.Host, m.Port, m.sslMode(), url.QueryEscape(mysqlSessionSQLMode))
 		db, err = sql.Open("mysql", dataSourceName)
 		if err != nil {
 			log.Error(err, "failed to validate db connection")
