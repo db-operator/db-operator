@@ -594,3 +594,335 @@ func TestPostgresParseAdminCredentials(t *testing.T) {
 		})
 	}
 }
+
+// setupUnprivilegedRole creates a role that can log in but not manage anything.
+// Call it before setupDatabase, so the database is gone when the role gets dropped.
+func setupUnprivilegedRole(t *testing.T) *DatabaseUser {
+	t.Helper()
+	p, _ := newPostgres()
+	admin := getPostgresAdmin()
+	role := &DatabaseUser{Username: uniqueName(), Password: "123123"}
+
+	create := fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD %s", pq.QuoteIdentifier(role.Username), pq.QuoteLiteral(role.Password))
+	require.NoError(t, p.executeExec(t.Context(), "postgres", create, admin))
+	t.Cleanup(func() {
+		drop := "DROP ROLE " + pq.QuoteIdentifier(role.Username)
+		assert.NoError(t, p.executeExec(context.WithoutCancel(t.Context()), "postgres", drop, admin))
+	})
+	return role
+}
+
+// assertForbidden checks that the call failed for lack of privileges and nothing else.
+func assertForbidden(t *testing.T, err error, msgAndArgs ...any) {
+	t.Helper()
+	var pqErr *pq.Error
+	if assert.ErrorAs(t, err, &pqErr, msgAndArgs...) {
+		assert.Equal(t, "42501", string(pqErr.Code), pqErr.Message)
+	}
+}
+
+func TestPostgresSSLMode(t *testing.T) {
+	cases := map[string]struct {
+		enabled    bool
+		skipVerify bool
+		expected   string
+	}{
+		"disabled":              {enabled: false, expected: "disable"},
+		"disabled, skip verify": {enabled: false, skipVerify: true, expected: "disable"},
+		"verified":              {enabled: true, expected: "verify-ca"},
+		"unverified":            {enabled: true, skipVerify: true, expected: "require"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := Postgres{SSLEnabled: tc.enabled, SkipCAVerify: tc.skipVerify}
+			assert.Equal(t, tc.expected, p.sslMode())
+		})
+	}
+}
+
+func TestPostgresGetDatabaseAddress(t *testing.T) {
+	p, _ := newPostgres()
+	assert.Equal(t, DatabaseAddress{Host: p.Host, Port: p.Port}, p.GetDatabaseAddress(t.Context()))
+}
+
+func TestPostgresUnreachableServer(t *testing.T) {
+	p, user := newPostgres()
+	p.Port = 1
+	admin := getPostgresAdmin()
+	ctx := t.Context()
+
+	calls := map[string]func() error{
+		"executeExec":     func() error { return p.executeExec(ctx, "postgres", "SELECT 1", admin) },
+		"execAsUser":      func() error { return p.execAsUser(ctx, "SELECT 1", user) },
+		"execSettingRole": func() error { return p.execSettingRole(ctx, "postgres", "SELECT 1", user, admin) },
+		"CheckStatus":     func() error { return p.CheckStatus(ctx, user) },
+		"createSchemas": func() error {
+			withSchema := *p
+			withSchema.Schemas = []string{"unreachable"}
+			return withSchema.createSchemas(ctx, admin)
+		},
+		"dropPublicSchema": func() error {
+			dropping := *p
+			dropping.DropPublicSchema = true
+			return dropping.dropPublicSchema(ctx, admin)
+		},
+		"createDatabase": func() error { return p.createDatabase(ctx, admin) },
+		"createUser":     func() error { return p.createUser(ctx, admin, user) },
+		"createOrUpdateUser": func() error {
+			return p.createOrUpdateUser(ctx, admin, user)
+		},
+		"QueryAsUser": func() error {
+			_, err := p.QueryAsUser(ctx, "SELECT 1", user)
+			return err
+		},
+		"GetServerVersion": func() error {
+			_, err := p.GetServerVersion(ctx, admin)
+			return err
+		},
+		"ListDatabases": func() error {
+			_, err := p.ListDatabases(ctx, admin)
+			return err
+		},
+		"ListUsers": func() error {
+			_, err := p.ListUsers(ctx, admin)
+			return err
+		},
+	}
+
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			assert.Error(t, call())
+		})
+	}
+
+	t.Run("nothing is reported as existing", func(t *testing.T) {
+		assert.False(t, p.isDbExist(ctx, admin))
+		assert.False(t, p.isUserExist(ctx, admin, user))
+	})
+}
+
+func TestPostgresList(t *testing.T) {
+	p, user := setupPostgres(t)
+
+	databases, err := p.ListDatabases(t.Context(), getPostgresAdmin())
+	assert.NoError(t, err)
+	assert.Contains(t, databases, p.Database)
+
+	users, err := p.ListUsers(t.Context(), getPostgresAdmin())
+	assert.NoError(t, err)
+	assert.Contains(t, users, user.Username)
+}
+
+func TestPostgresCheckStatus(t *testing.T) {
+	p, user := setupPostgres(t)
+
+	t.Run("healthy", func(t *testing.T) {
+		assert.NoError(t, p.CheckStatus(t.Context(), user))
+	})
+
+	t.Run("wrong password", func(t *testing.T) {
+		wrong := &DatabaseUser{Username: user.Username, Password: "wrong"}
+		assert.ErrorContains(t, p.CheckStatus(t.Context(), wrong), "db conn test failed")
+	})
+
+	t.Run("missing schema", func(t *testing.T) {
+		config := *p
+		config.Schemas = []string{"missing"}
+		assert.Error(t, config.CheckStatus(t.Context(), user))
+	})
+
+	t.Run("missing extension", func(t *testing.T) {
+		config := *p
+		config.Extensions = []string{"missing"}
+		assert.Error(t, config.CheckStatus(t.Context(), user))
+	})
+}
+
+func TestPostgresCreateDatabaseErrors(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("missing template", func(t *testing.T) {
+		p, _ := newPostgres()
+		p.Template = uniqueName()
+		assert.Error(t, p.createDatabase(t.Context(), admin))
+	})
+
+	cases := map[string]struct {
+		configure func(p *Postgres)
+		expected  string
+	}{
+		"unknown extension": {
+			configure: func(p *Postgres) { p.Extensions = []string{"missing"} },
+			expected:  "can not add extension",
+		},
+		"reserved schema name": {
+			configure: func(p *Postgres) { p.Schemas = []string{"pg_reserved"} },
+			expected:  "reserved",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p, _ := newPostgres()
+			setupDatabase(t, p)
+
+			config := *p
+			tc.configure(&config)
+			assert.ErrorContains(t, config.createDatabase(t.Context(), admin), tc.expected)
+		})
+	}
+
+	unprivileged := map[string]struct {
+		configure func(p *Postgres)
+		expected  string
+	}{
+		"monitoring": {
+			configure: func(p *Postgres) { p.Monitoring = true },
+			expected:  "can not enable monitoring",
+		},
+		"dropping the public schema": {
+			configure: func(p *Postgres) { p.DropPublicSchema = true },
+			expected:  "can not drop public schema",
+		},
+	}
+	for name, tc := range unprivileged {
+		t.Run(name+" without privileges", func(t *testing.T) {
+			role := setupUnprivilegedRole(t)
+			p, _ := newPostgres()
+			setupDatabase(t, p)
+
+			config := *p
+			tc.configure(&config)
+			assert.ErrorContains(t, config.createDatabase(t.Context(), role), tc.expected)
+		})
+	}
+
+	t.Run("public schema dropped without other schemas", func(t *testing.T) {
+		p, _ := newPostgres()
+		p.DropPublicSchema = true
+		setupDatabase(t, p)
+	})
+}
+
+func TestPostgresExecSettingRoleErrors(t *testing.T) {
+	admin := getPostgresAdmin()
+	p, role := setupPostgres(t)
+
+	assert.Error(t, p.execSettingRole(t.Context(), p.Database, "SELECT 1", &DatabaseUser{Username: uniqueName()}, admin), "unknown role")
+	assert.Error(t, p.execSettingRole(t.Context(), p.Database, "SELECT * FROM missing", role, admin), "failing query")
+}
+
+func TestPostgresExtraPrivileges(t *testing.T) {
+	admin := getPostgresAdmin()
+
+	t.Run("granted and revoked", func(t *testing.T) {
+		p, _ := setupPostgres(t)
+		user := &DatabaseUser{
+			Username:             uniqueName(),
+			Password:             "123123",
+			AccessType:           ACCESS_TYPE_READONLY,
+			ExtraPrivileges:      []string{"pg_monitor"},
+			GrantToAdminOnDelete: true,
+		}
+		setupUser(t, p, user)
+
+		isMember := fmt.Sprintf("SELECT 1 FROM pg_auth_members WHERE roleid = 'pg_monitor'::regrole AND member = %s::regrole", pq.QuoteLiteral(user.Username))
+		assert.True(t, p.isRowExist(t.Context(), "postgres", isMember, admin.Username, admin.Password))
+
+		require.NoError(t, p.revokePermissions(t.Context(), admin, user))
+		assert.False(t, p.isRowExist(t.Context(), "postgres", isMember, admin.Username, admin.Password))
+	})
+
+	t.Run("unknown role", func(t *testing.T) {
+		p, _ := setupPostgres(t)
+		user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: ACCESS_TYPE_READONLY}
+		setupUser(t, p, user)
+		user.ExtraPrivileges = []string{uniqueName()}
+
+		assert.Error(t, p.setUserPermission(t.Context(), admin, user))
+		assert.Error(t, p.revokePermissions(t.Context(), admin, user))
+	})
+}
+
+func TestPostgresPermissionErrors(t *testing.T) {
+	admin := getPostgresAdmin()
+	accessTypes := []string{ACCESS_TYPE_MAINUSER, ACCESS_TYPE_READONLY, ACCESS_TYPE_READWRITE}
+
+	t.Run("unknown access type", func(t *testing.T) {
+		p, _ := setupPostgres(t)
+		user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: "unknown"}
+		dropUserOnCleanup(t, p, user)
+
+		assert.ErrorContains(t, p.createUser(t.Context(), admin, user), "unknown access type")
+		assert.ErrorContains(t, p.createOrUpdateUser(t.Context(), admin, user), "unknown access type")
+	})
+
+	t.Run("missing schema", func(t *testing.T) {
+		p, user := setupPostgres(t)
+		p.Schemas = []string{"missing"}
+
+		for _, accessType := range accessTypes {
+			user.AccessType = accessType
+			assert.Error(t, p.setUserPermission(t.Context(), admin, user), accessType)
+		}
+		user.AccessType = ACCESS_TYPE_READONLY
+		assert.Error(t, p.revokePermissions(t.Context(), admin, user))
+	})
+
+	t.Run("managing users without privileges", func(t *testing.T) {
+		role := setupUnprivilegedRole(t)
+		p, user := setupPostgres(t)
+		newUser := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: ACCESS_TYPE_READONLY}
+
+		assertForbidden(t, p.createUser(t.Context(), role, newUser))
+		assertForbidden(t, p.createOrUpdateUser(t.Context(), role, newUser))
+		assertForbidden(t, p.createOrUpdateUser(t.Context(), role, user), "updating")
+		assertForbidden(t, p.deleteUser(t.Context(), role, user))
+		assert.Error(t, p.updateUser(t.Context(), admin, newUser), "updating a missing user")
+	})
+
+	// The first statement that fails depends on the objects that exist in the schema
+	objects := map[string]string{
+		"a table":    "CREATE TABLE existing (id integer)",
+		"a sequence": "CREATE SEQUENCE existing",
+		"no objects": "SELECT 1",
+	}
+	for object, create := range objects {
+		for _, accessType := range []string{ACCESS_TYPE_READONLY, ACCESS_TYPE_READWRITE} {
+			t.Run("granting "+accessType+" on "+object+" without privileges", func(t *testing.T) {
+				role := setupUnprivilegedRole(t)
+				p, mainUser := setupPostgres(t)
+				user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: accessType}
+				setupUser(t, p, user)
+				requireAllowed(t, p, mainUser, create)
+
+				assertForbidden(t, p.setUserPermission(t.Context(), role, user))
+			})
+		}
+	}
+
+	for _, accessType := range []string{ACCESS_TYPE_READONLY, ACCESS_TYPE_READWRITE} {
+		t.Run("RDS workaround can't set the role for "+accessType, func(t *testing.T) {
+			role := setupUnprivilegedRole(t)
+			p, _ := setupPostgres(t)
+			user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: accessType}
+			setupUser(t, p, user)
+			p.RDSIAMImpersonateWorkaround = true
+
+			assertForbidden(t, p.setUserPermission(t.Context(), role, user))
+		})
+	}
+
+	t.Run("revoking without privileges", func(t *testing.T) {
+		role := setupUnprivilegedRole(t)
+		p, _ := setupPostgres(t)
+		user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: ACCESS_TYPE_READONLY}
+		setupUser(t, p, user)
+
+		assertForbidden(t, p.revokePermissions(t.Context(), role, user), "default privileges")
+
+		// The role may alter its own default privileges, so dropping owned objects fails next
+		p.MainUser = role
+		assertForbidden(t, p.revokePermissions(t.Context(), role, user), "owned objects")
+	})
+}
