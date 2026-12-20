@@ -20,20 +20,8 @@ import (
 
 	"github.com/db-operator/db-operator/v2/pkg/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
-
-func testClickhouse() (*Clickhouse, *DatabaseUser) {
-	return &Clickhouse{
-			Host:     test.GetClickhouseHost(),
-			Port:     test.GetClickhousePort(),
-			Database: "testdb",
-			Cluster:  test.GetClickhouseCluster(),
-		}, &DatabaseUser{
-			Username:   "testuser",
-			Password:   "testpwd",
-			AccessType: ACCESS_TYPE_MAINUSER,
-		}
-}
 
 func getClickhouseAdmin() *DatabaseUser {
 	return &DatabaseUser{
@@ -42,311 +30,462 @@ func getClickhouseAdmin() *DatabaseUser {
 	}
 }
 
-func clickhouseDatabaseEngine(t *testing.T, c *Clickhouse, admin *DatabaseUser) string {
-	db, err := c.getDbConn(context.TODO(), admin.Username, admin.Password)
-	assert.NoError(t, err)
-	defer db.Close()
+// newClickhouse returns a config with a unique database and main user, neither of which exists yet.
+func newClickhouse() (*Clickhouse, *DatabaseUser) {
+	mainUser := &DatabaseUser{Username: uniqueName(), Password: "testpassword", AccessType: ACCESS_TYPE_MAINUSER}
+	return &Clickhouse{
+		Host:     test.GetClickhouseHost(),
+		Port:     test.GetClickhousePort(),
+		Database: uniqueName(),
+		Cluster:  test.GetClickhouseCluster(),
+	}, mainUser
+}
 
-	var engine string
-	err = db.QueryRow("SELECT engine FROM system.databases WHERE name = ?", c.Database).Scan(&engine)
-	if err != nil {
-		return ""
+func setupClickhouseDatabase(t *testing.T, c *Clickhouse) {
+	t.Helper()
+	require.NoError(t, c.createDatabase(t.Context(), getClickhouseAdmin()))
+	database := *c
+	t.Cleanup(func() {
+		// t.Context() is already canceled during cleanup
+		assert.NoError(t, database.deleteDatabase(context.WithoutCancel(t.Context()), getClickhouseAdmin()))
+	})
+}
+
+func dropClickhouseUserOnCleanup(t *testing.T, c *Clickhouse, user *DatabaseUser) {
+	t.Helper()
+	t.Cleanup(func() {
+		assert.NoError(t, c.deleteUser(context.WithoutCancel(t.Context()), getClickhouseAdmin(), user))
+	})
+}
+
+func setupClickhouseUser(t *testing.T, c *Clickhouse, user *DatabaseUser) {
+	t.Helper()
+	dropClickhouseUserOnCleanup(t, c, user)
+	require.NoError(t, c.createUser(t.Context(), getClickhouseAdmin(), user))
+}
+
+// setupClickhouse creates a database with its main user.
+func setupClickhouse(t *testing.T) (*Clickhouse, *DatabaseUser) {
+	t.Helper()
+	c, mainUser := newClickhouse()
+	setupClickhouseDatabase(t, c)
+	setupClickhouseUser(t, c, mainUser)
+	return c, mainUser
+}
+
+// setupClickhouseTable creates a database holding a table with one row.
+func setupClickhouseTable(t *testing.T) (*Clickhouse, *DatabaseUser, string) {
+	t.Helper()
+	c, mainUser := setupClickhouse(t)
+	table := c.Database + ".test"
+	assertClickhouseAllowed(t, c, mainUser,
+		"CREATE TABLE "+table+" (id UInt32, name String) ENGINE = MergeTree ORDER BY id",
+		"INSERT INTO "+table+" VALUES (1, 'test')",
+	)
+	return c, mainUser, table
+}
+
+func setupClickhouseRole(t *testing.T, c *Clickhouse) string {
+	t.Helper()
+	admin := getClickhouseAdmin()
+	role := uniqueName()
+	require.NoError(t, c.executeQuery(t.Context(), "CREATE ROLE "+role+c.onCluster(), admin))
+	t.Cleanup(func() {
+		assert.NoError(t, c.executeQuery(context.WithoutCancel(t.Context()), "DROP ROLE "+role+c.onCluster(), admin))
+	})
+	return role
+}
+
+func assertClickhouseAllowed(t *testing.T, c *Clickhouse, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.NoError(t, c.execAsUser(t.Context(), query, user), query)
 	}
+}
+
+func assertClickhouseDenied(t *testing.T, c *Clickhouse, user *DatabaseUser, queries ...string) {
+	t.Helper()
+	for _, query := range queries {
+		assert.Error(t, c.execAsUser(t.Context(), query, user), query)
+	}
+}
+
+func clickhouseDatabaseEngine(t *testing.T, c *Clickhouse) string {
+	t.Helper()
+	admin := getClickhouseAdmin()
+	query := "SELECT ifNull((SELECT engine FROM system.databases WHERE name = " + clickhouseQuoteString(c.Database) + "), '')"
+	engine, err := c.QueryAsUser(t.Context(), query, admin)
+	require.NoError(t, err)
 	return engine
 }
 
-func TestClickhouseCheckStatus(t *testing.T) {
-	c, dbu := testClickhouse()
-	admin := getClickhouseAdmin()
-	assert.Error(t, c.CheckStatus(context.TODO(), dbu))
-
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.CheckStatus(context.TODO(), dbu))
-
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-	assert.Error(t, c.CheckStatus(context.TODO(), dbu))
-
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.Error(t, c.CheckStatus(context.TODO(), dbu))
-}
-
 func TestClickhouseExecuteQuery(t *testing.T) {
-	c, _ := testClickhouse()
+	c, _ := newClickhouse()
 	admin := getClickhouseAdmin()
-	assert.NoError(t, c.executeQuery(context.TODO(), "SELECT 1", admin))
+
+	assert.NoError(t, c.executeQuery(t.Context(), "SELECT 1", admin))
+	assert.Error(t, c.executeQuery(t.Context(), "SELECT * FROM missing.missing", admin))
 
 	admin.Password = "wrongpass"
-	assert.Error(t, c.executeQuery(context.TODO(), "SELECT 1", admin))
+	assert.Error(t, c.executeQuery(t.Context(), "SELECT 1", admin))
 }
 
-func TestClickhouseCreateDatabase(t *testing.T) {
+func TestClickhouseCreateAndDeleteDatabase(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, _ := testClickhouse()
-	c.Database = "createtest"
 
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
+	for name, testCase := range map[string]struct{ suffix, cluster, engine string }{
+		"without cluster": {engine: "Atomic"},
+		"on cluster":      {cluster: test.GetClickhouseCluster(), engine: "Replicated"},
+		"backtick":        {suffix: "` quoted", cluster: test.GetClickhouseCluster(), engine: "Replicated"},
+		"single quote":    {suffix: "' quoted", cluster: test.GetClickhouseCluster(), engine: "Replicated"},
+		"backslash":       {suffix: `\ quoted`, cluster: test.GetClickhouseCluster(), engine: "Replicated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name != "without cluster" && testCase.cluster == "" {
+				t.Skip("CLICKHOUSE_CLUSTER is not set")
+			}
+			c, user := newClickhouse()
+			c.Database += testCase.suffix
+			c.Cluster = testCase.cluster
 
-	expected := "Atomic"
-	if c.Cluster != "" {
-		expected = "Replicated"
+			require.NoError(t, c.createDatabase(t.Context(), admin))
+			assert.NoError(t, c.createDatabase(t.Context(), admin), "creating twice")
+			assert.Equal(t, testCase.engine, clickhouseDatabaseEngine(t, c))
+			setupClickhouseUser(t, c, user)
+			assert.NoError(t, c.CheckStatus(t.Context(), user))
+
+			require.NoError(t, c.deleteDatabase(t.Context(), admin))
+			assert.Error(t, c.CheckStatus(t.Context(), user))
+			assert.Empty(t, clickhouseDatabaseEngine(t, c))
+			assert.NoError(t, c.deleteDatabase(t.Context(), admin), "deleting twice")
+		})
 	}
-	assert.Equal(t, expected, clickhouseDatabaseEngine(t, c, admin))
-
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
-
-func TestClickhouseCreateDatabaseWithoutCluster(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, _ := testClickhouse()
-	c.Database = "createtest-local"
-	c.Cluster = ""
-
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.Equal(t, "Atomic", clickhouseDatabaseEngine(t, c, admin))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-	assert.Equal(t, "", clickhouseDatabaseEngine(t, c, admin))
 }
 
 func TestClickhouseCreateOrUpdateUser(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
 
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	assert.True(t, c.isUserExist(context.TODO(), admin, dbu))
+	t.Run("creates and then changes the password", func(t *testing.T) {
+		c, user := newClickhouse()
+		setupClickhouseDatabase(t, c)
+		dropClickhouseUserOnCleanup(t, c, user)
 
-	dbu.Password = "newpwd"
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.CheckStatus(context.TODO(), dbu))
+		require.NoError(t, c.createOrUpdateUser(t.Context(), admin, user))
+		old := *user
+		user.Password = "changed"
+		require.NoError(t, c.createOrUpdateUser(t.Context(), admin, user))
 
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
+		assert.NoError(t, c.CheckStatus(t.Context(), user))
+		assert.Error(t, c.CheckStatus(t.Context(), &old))
+	})
+
+	t.Run("refuses to create twice or update a missing user", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		assert.ErrorContains(t, c.createUser(t.Context(), admin, user), "already exists")
+
+		missing := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: ACCESS_TYPE_READONLY}
+		assert.ErrorContains(t, c.updateUser(t.Context(), admin, missing), "doesn't exist")
+	})
+
+	t.Run("unknown access type", func(t *testing.T) {
+		c, user := newClickhouse()
+		user.AccessType = "unknown"
+		dropClickhouseUserOnCleanup(t, c, user)
+
+		assert.ErrorContains(t, c.createUser(t.Context(), admin, user), "unknown access type")
+		assert.ErrorContains(t, c.createOrUpdateUser(t.Context(), admin, user), "unknown access type")
+	})
+
+	t.Run("errors don't contain the password", func(t *testing.T) {
+		c, weak := setupClickhouse(t)
+		weak.AccessType = ACCESS_TYPE_READONLY
+		user := &DatabaseUser{Username: uniqueName(), Password: "very-secret", AccessType: ACCESS_TYPE_READONLY}
+		unknownCluster := *c
+		unknownCluster.Cluster = "unknown"
+
+		for _, err := range []error{
+			c.createUser(t.Context(), weak, user),
+			unknownCluster.createUser(t.Context(), admin, user),
+		} {
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), user.Password)
+		}
+	})
 }
 
-func TestClickhouseQueryAsUser(t *testing.T) {
+func TestClickhousePermissions(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "CREATE TABLE testdb.test (id UInt32, name String) ENGINE = MergeTree ORDER BY id", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "INSERT INTO testdb.test VALUES (1, 'test')", dbu))
+	t.Run("main user", func(t *testing.T) {
+		c, user, table := setupClickhouseTable(t)
 
-	res, err := c.QueryAsUser(context.TODO(), "SELECT name FROM testdb.test", dbu)
-	assert.NoError(t, err)
-	assert.Equal(t, "test", res)
+		assertClickhouseAllowed(t, c, user,
+			"ALTER TABLE "+table+" UPDATE name = 'new' WHERE id = 1",
+			"ALTER TABLE "+table+" DELETE WHERE id = 1",
+			"ALTER TABLE "+table+" ADD COLUMN extra String",
+			"DROP TABLE "+table+" SYNC",
+		)
+		assertClickhouseDenied(t, c, user, "CREATE DATABASE "+uniqueName(), "CREATE USER "+uniqueName())
+	})
 
-	_, err = c.QueryAsUser(context.TODO(), "SELECT * FROM testdb.test", dbu)
-	assert.Error(t, err)
+	for accessType, canWrite := range map[string]bool{
+		ACCESS_TYPE_READONLY:  false,
+		ACCESS_TYPE_READWRITE: true,
+	} {
+		t.Run(accessType, func(t *testing.T) {
+			c, mainUser, table := setupClickhouseTable(t)
+			user := &DatabaseUser{Username: uniqueName(), Password: "123123", AccessType: accessType}
+			setupClickhouseUser(t, c, user)
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "DROP TABLE testdb.test SYNC", dbu))
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
+			// Tables created after the user was, are covered as well
+			later := c.Database + ".later"
+			assertClickhouseAllowed(t, c, mainUser, "CREATE TABLE "+later+" (id UInt32) ENGINE = MergeTree ORDER BY id")
+			assertClickhouseAllowed(t, c, user, "SELECT * FROM "+table, "SELECT * FROM "+later)
+			assertClickhouseDenied(t, c, user,
+				"CREATE TABLE "+c.Database+".other (id UInt32) ENGINE = MergeTree ORDER BY id",
+				"DROP TABLE "+table,
+			)
 
-func TestClickhouseMainUserLifecycle(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	c.Database = "maintest"
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-
-	assert.NoError(t, c.execAsUser(context.TODO(), "CREATE TABLE maintest.test_1 (id UInt32, name String) ENGINE = MergeTree ORDER BY id", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "INSERT INTO maintest.test_1 VALUES (1, 'test-1')", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "SELECT * FROM maintest.test_1", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "ALTER TABLE maintest.test_1 UPDATE name = 'test-1-new' WHERE id = 1", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "ALTER TABLE maintest.test_1 DELETE WHERE id = 1", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "ALTER TABLE maintest.test_1 ADD COLUMN extra String", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "DROP TABLE maintest.test_1 SYNC", dbu))
-
-	assert.Error(t, c.execAsUser(context.TODO(), "CREATE DATABASE othertest", dbu))
-	assert.Error(t, c.execAsUser(context.TODO(), "CREATE USER otheruser", dbu))
-
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
-
-func TestClickhouseReadOnlyUserLifecycle(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	c.Database = "readonlytest"
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	readonlyUser := &DatabaseUser{
-		Username:   "readonly",
-		Password:   "123123",
-		AccessType: ACCESS_TYPE_READONLY,
+			check := assertClickhouseDenied
+			if canWrite {
+				check = assertClickhouseAllowed
+			}
+			check(t, c, user,
+				"INSERT INTO "+table+" VALUES (2, 'test')",
+				"ALTER TABLE "+table+" UPDATE name = 'new' WHERE id = 1",
+				"ALTER TABLE "+table+" DELETE WHERE id = 1",
+			)
+		})
 	}
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "CREATE TABLE readonlytest.test_1 (id UInt32, name String) ENGINE = MergeTree ORDER BY id", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "INSERT INTO readonlytest.test_1 VALUES (1, 'test-1')", dbu))
+	t.Run("main user can't reach other databases", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		_, _, secret := setupClickhouseTable(t)
+		own := c.Database
 
-	assert.NoError(t, c.createUser(context.TODO(), admin, readonlyUser))
-	assert.Error(t, c.createUser(context.TODO(), admin, readonlyUser))
-	assert.NoError(t, c.updateUser(context.TODO(), admin, readonlyUser))
+		assertClickhouseDenied(t, c, user,
+			"SELECT * FROM "+secret,
+			"CREATE VIEW "+own+".v DEFINER = "+admin.Username+" SQL SECURITY DEFINER AS SELECT * FROM "+secret,
+			"CREATE VIEW "+own+".v SQL SECURITY NONE AS SELECT * FROM "+secret,
+			"CREATE MATERIALIZED VIEW "+own+".mv ENGINE = MergeTree ORDER BY id POPULATE AS SELECT * FROM "+secret,
+		)
+	})
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "SELECT * FROM readonlytest.test_1", readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "INSERT INTO readonlytest.test_1 VALUES (2, 'test-2')", readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "ALTER TABLE readonlytest.test_1 UPDATE name = 'x' WHERE id = 1", readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "ALTER TABLE readonlytest.test_1 DELETE WHERE id = 1", readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "CREATE TABLE readonlytest.test_2 (id UInt32) ENGINE = MergeTree ORDER BY id", readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "DROP TABLE readonlytest.test_1", readonlyUser))
+	t.Run("a wildcard in the database name matches nothing else", func(t *testing.T) {
+		other, _, secret := setupClickhouseTable(t)
+		c, user := newClickhouse()
+		c.Database = other.Database[:len(other.Database)-1] + "*"
+		setupClickhouseDatabase(t, c)
+		setupClickhouseUser(t, c, user)
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "CREATE TABLE readonlytest.test_2 (id UInt32) ENGINE = MergeTree ORDER BY id", dbu))
-	assert.NoError(t, c.execAsUser(context.TODO(), "SELECT * FROM readonlytest.test_2", readonlyUser))
+		assertClickhouseDenied(t, c, user, "SELECT * FROM "+secret)
+	})
 
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, readonlyUser))
-	assert.False(t, c.isUserExist(context.TODO(), admin, readonlyUser))
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
+	t.Run("revoked", func(t *testing.T) {
+		c, user := setupClickhouse(t)
 
-func TestClickhouseReadWriteUserLifecycle(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	c.Database = "readwritetest"
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	readwriteUser := &DatabaseUser{
-		Username:   "readwrite",
-		Password:   "123123",
-		AccessType: ACCESS_TYPE_READWRITE,
-	}
+		require.NoError(t, c.revokePermissions(t.Context(), admin, user))
+		assert.Error(t, c.CheckStatus(t.Context(), user))
+	})
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "CREATE TABLE readwritetest.test_1 (id UInt32, name String) ENGINE = MergeTree ORDER BY id", dbu))
-	assert.NoError(t, c.createUser(context.TODO(), admin, readwriteUser))
+	t.Run("revoking from a missing user", func(t *testing.T) {
+		c, user := newClickhouse()
+		assert.NoError(t, c.revokePermissions(t.Context(), admin, user))
+	})
 
-	assert.NoError(t, c.execAsUser(context.TODO(), "INSERT INTO readwritetest.test_1 VALUES (1, 'test-1')", readwriteUser))
-	assert.NoError(t, c.execAsUser(context.TODO(), "SELECT * FROM readwritetest.test_1", readwriteUser))
-	assert.NoError(t, c.execAsUser(context.TODO(), "ALTER TABLE readwritetest.test_1 UPDATE name = 'x' WHERE id = 1", readwriteUser))
-	assert.NoError(t, c.execAsUser(context.TODO(), "ALTER TABLE readwritetest.test_1 DELETE WHERE id = 1", readwriteUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "CREATE TABLE readwritetest.test_2 (id UInt32) ENGINE = MergeTree ORDER BY id", readwriteUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "DROP TABLE readwritetest.test_1", readwriteUser))
+	t.Run("extra privileges", func(t *testing.T) {
+		shared, _, table := setupClickhouseTable(t)
+		c, user := newClickhouse()
+		role := setupClickhouseRole(t, c)
+		require.NoError(t, c.executeQuery(t.Context(), "GRANT"+c.onCluster()+" SELECT ON "+shared.Database+".* TO "+role, admin))
+		setupClickhouseDatabase(t, c)
+		user.ExtraPrivileges = []string{role}
+		setupClickhouseUser(t, c, user)
 
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, readwriteUser))
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
+		assertClickhouseAllowed(t, c, user, "SELECT * FROM "+table)
+		require.NoError(t, c.revokePermissions(t.Context(), admin, user))
+		assertClickhouseDenied(t, c, user, "SELECT * FROM "+table)
+	})
 
-func TestClickhouseRevokePermissions(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	c.Database = "revoketest"
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.CheckStatus(context.TODO(), dbu))
+	t.Run("unknown extra privilege", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		user.ExtraPrivileges = []string{uniqueName()}
 
-	assert.NoError(t, c.revokePermissions(context.TODO(), admin, dbu))
-	assert.Error(t, c.CheckStatus(context.TODO(), dbu))
-
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.revokePermissions(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-}
-
-func TestClickhouseExtraPrivileges(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, _ := testClickhouse()
-	c.Database = "extraprivilegestest"
-	shared := &Clickhouse{Host: c.Host, Port: c.Port, Database: "extraprivilegesshared", Cluster: c.Cluster}
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, shared.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.executeQuery(context.TODO(), "CREATE TABLE extraprivilegesshared.test_1 (id UInt32) ENGINE = MergeTree ORDER BY id", admin))
-	assert.NoError(t, c.executeQuery(context.TODO(), "CREATE ROLE IF NOT EXISTS extra_reader"+c.onCluster(), admin))
-	assert.NoError(t, c.executeQuery(context.TODO(), "GRANT"+c.onCluster()+" SELECT ON extraprivilegesshared.* TO extra_reader", admin))
-
-	readonlyUser := &DatabaseUser{
-		Username:        "readonlyextra",
-		Password:        "123123",
-		AccessType:      ACCESS_TYPE_READONLY,
-		ExtraPrivileges: []string{"extra_reader"},
-	}
-
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, readonlyUser))
-	assert.NoError(t, c.execAsUser(context.TODO(), "SELECT * FROM extraprivilegesshared.test_1", readonlyUser))
-
-	assert.NoError(t, c.revokePermissions(context.TODO(), admin, readonlyUser))
-	assert.Error(t, c.execAsUser(context.TODO(), "SELECT * FROM extraprivilegesshared.test_1", readonlyUser))
-	assert.Error(t, c.CheckStatus(context.TODO(), readonlyUser))
-
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, readonlyUser))
-	assert.NoError(t, c.executeQuery(context.TODO(), "DROP ROLE IF EXISTS extra_reader"+c.onCluster(), admin))
-	assert.NoError(t, shared.deleteDatabase(context.TODO(), admin))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
+		assert.Error(t, c.setUserPermission(t.Context(), admin, user))
+		assert.Error(t, c.revokePermissions(t.Context(), admin, user))
+	})
 }
 
 func TestClickhouseDeleteUser(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
+	c, user := setupClickhouse(t)
 
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.False(t, c.isUserExist(context.TODO(), admin, dbu))
+	require.NoError(t, c.deleteUser(t.Context(), admin, user))
+	assert.False(t, c.isUserExist(t.Context(), admin, user))
+	assert.NoError(t, c.deleteUser(t.Context(), admin, user), "deleting twice")
 }
 
-func TestClickhouseDeleteDatabase(t *testing.T) {
+func TestClickhousePasswordsAreQuoted(t *testing.T) {
+	for name, password := range map[string]string{
+		"space":          "with space",
+		"single quote":   "with'quote",
+		"backslash":      `with\backslash`,
+		"trailing slash": `trailing\`,
+		"comment":        "known' -- ",
+		"question mark":  "what?",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, user := newClickhouse()
+			user.Password = password
+			setupClickhouseDatabase(t, c)
+			setupClickhouseUser(t, c, user)
+			assert.NoError(t, c.CheckStatus(t.Context(), user))
+
+			require.NoError(t, c.updateUser(t.Context(), getClickhouseAdmin(), user))
+			assert.NoError(t, c.CheckStatus(t.Context(), user))
+
+			truncated := *user
+			truncated.Password = "known"
+			assert.Error(t, c.CheckStatus(t.Context(), &truncated))
+		})
+	}
+}
+
+// Each payload extends a single statement, the server doesn't accept stacked ones.
+func TestClickhouseDoesNotRunInjectedSQL(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, _ := testClickhouse()
 
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
-	assert.Equal(t, "", clickhouseDatabaseEngine(t, c, admin))
+	t.Run("user name can't grant access to another user", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		_, bystander := setupClickhouse(t)
+		malicious := *user
+		malicious.Username += "`, `" + bystander.Username
+
+		_ = c.setUserPermission(t.Context(), admin, &malicious)
+		assert.Error(t, c.CheckStatus(t.Context(), bystander))
+	})
+
+	t.Run("database name can't grant access to another user", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		_, bystander := setupClickhouse(t)
+		malicious := *c
+		malicious.Database += "`.* TO `" + bystander.Username + "` -- "
+
+		_ = malicious.setUserPermission(t.Context(), admin, user)
+		assert.Error(t, c.CheckStatus(t.Context(), bystander))
+	})
+
+	t.Run("extra privilege can't grant a role to another user", func(t *testing.T) {
+		c, user := setupClickhouse(t)
+		_, bystander := setupClickhouse(t)
+		role := setupClickhouseRole(t, c)
+		require.NoError(t, c.executeQuery(t.Context(), "GRANT"+c.onCluster()+" SELECT ON "+c.Database+".* TO "+role, admin))
+		user.ExtraPrivileges = []string{role + "` TO `" + bystander.Username + "` -- "}
+
+		assert.Error(t, c.setUserPermission(t.Context(), admin, user))
+		assert.Error(t, c.CheckStatus(t.Context(), bystander), "injected grant was executed")
+	})
 }
 
-func TestClickhouseListDatabasesAndUsers(t *testing.T) {
+func TestClickhouseHandlerLifecycle(t *testing.T) {
 	admin := getClickhouseAdmin()
-	c, dbu := testClickhouse()
-	c.Database = "listtest"
-	assert.NoError(t, c.createDatabase(context.TODO(), admin))
-	assert.NoError(t, c.createOrUpdateUser(context.TODO(), admin, dbu))
+	c, user := newClickhouse()
 
-	databases, err := c.ListDatabases(context.TODO(), admin)
-	assert.NoError(t, err)
-	assert.Contains(t, databases, "listtest")
+	require.NoError(t, CreateDatabase(t.Context(), c, admin))
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		assert.NoError(t, DeleteDatabase(ctx, c, admin))
+		assert.NoError(t, DeleteUser(ctx, c, user, admin))
+	})
 
-	users, err := c.ListUsers(context.TODO(), admin)
-	assert.NoError(t, err)
-	assert.Contains(t, users, dbu.Username)
-
-	assert.NoError(t, c.deleteUser(context.TODO(), admin, dbu))
-	assert.NoError(t, c.deleteDatabase(context.TODO(), admin))
+	require.NoError(t, CreateOrUpdateUser(t.Context(), c, user, admin))
+	assert.NoError(t, c.CheckStatus(t.Context(), user))
 }
 
-func TestClickhouseGetCredentials(t *testing.T) {
-	c, dbu := testClickhouse()
+func TestClickhouseQueryAsUser(t *testing.T) {
+	c, user, table := setupClickhouseTable(t)
 
-	cred := c.GetCredentials(context.TODO(), dbu)
-	assert.Equal(t, dbu.Username, cred.Username)
-	assert.Equal(t, c.Database, cred.Name)
-	assert.Equal(t, dbu.Password, cred.Password)
+	res, err := c.QueryAsUser(t.Context(), "SELECT name FROM "+table, user)
+	require.NoError(t, err)
+	assert.Equal(t, "test", res)
+
+	_, err = c.QueryAsUser(t.Context(), "SELECT * FROM "+table, user)
+	assert.Error(t, err, "a row with several columns can't be scanned into a string")
 }
 
-func TestClickhouseParseAdminCredentials(t *testing.T) {
-	c, _ := testClickhouse()
+func TestClickhouseList(t *testing.T) {
+	c, user := setupClickhouse(t)
 
-	_, err := c.ParseAdminCredentials(context.TODO(), map[string][]byte{"unknownkey": []byte("wrong")})
+	databases, err := c.ListDatabases(t.Context(), getClickhouseAdmin())
+	require.NoError(t, err)
+	assert.Contains(t, databases, c.Database)
+
+	users, err := c.ListUsers(t.Context(), getClickhouseAdmin())
+	require.NoError(t, err)
+	assert.Contains(t, users, user.Username)
+}
+
+func TestClickhouseUnreachableServer(t *testing.T) {
+	c, user := newClickhouse()
+	c.Port = 1
+	c.SSLEnabled = true
+	admin := getClickhouseAdmin()
+
+	assert.Error(t, c.createDatabase(t.Context(), admin))
+	assert.Error(t, c.createOrUpdateUser(t.Context(), admin, user))
+	assert.False(t, c.isUserExist(t.Context(), admin, user))
+	assert.Error(t, c.CheckStatus(t.Context(), user))
+	_, err := c.QueryAsUser(t.Context(), "SELECT 1", user)
 	assert.Error(t, err)
-
-	cred, err := c.ParseAdminCredentials(context.TODO(), map[string][]byte{"user": []byte("admin"), "password": []byte("secret")})
-	assert.NoError(t, err)
-	assert.Equal(t, "admin", cred.Username)
-	assert.Equal(t, "secret", cred.Password)
-
-	cred, err = c.ParseAdminCredentials(context.TODO(), map[string][]byte{"password": []byte("secret")})
-	assert.NoError(t, err)
-	assert.Equal(t, "default", cred.Username)
+	_, err = c.GetServerVersion(t.Context(), admin)
+	assert.Error(t, err)
+	_, err = c.ListUsers(t.Context(), admin)
+	assert.Error(t, err)
 }
 
 func TestClickhouseGetServerVersion(t *testing.T) {
-	admin := getClickhouseAdmin()
-	c, _ := testClickhouse()
-	got, err := c.GetServerVersion(t.Context(), admin)
-	assert.NoError(t, err)
-	assert.NotEmpty(t, got)
+	c, _ := newClickhouse()
+
+	version, err := c.GetServerVersion(t.Context(), getClickhouseAdmin())
+	require.NoError(t, err)
+	assert.NotEmpty(t, version)
+}
+
+func TestClickhouseGetCredentials(t *testing.T) {
+	c, user := newClickhouse()
+
+	assert.Equal(t, Credentials{Name: c.Database, Username: user.Username, Password: user.Password},
+		c.GetCredentials(t.Context(), user))
+	assert.Equal(t, DatabaseAddress{Host: c.Host, Port: c.Port}, c.GetDatabaseAddress(t.Context()))
+}
+
+func TestClickhouseParseAdminCredentials(t *testing.T) {
+	c, _ := newClickhouse()
+
+	for name, testCase := range map[string]struct {
+		data     map[string][]byte
+		expected *DatabaseUser
+	}{
+		"user and password": {
+			data:     map[string][]byte{"user": []byte("admin"), "password": []byte("secret")},
+			expected: &DatabaseUser{Username: "admin", Password: "secret"},
+		},
+		"default user": {
+			data:     map[string][]byte{"password": []byte("secret")},
+			expected: &DatabaseUser{Username: "default", Password: "secret"},
+		},
+		"no password": {data: map[string][]byte{"unknown": []byte("wrong")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			admin, err := c.ParseAdminCredentials(t.Context(), testCase.data)
+			if testCase.expected == nil {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, admin)
+		})
+	}
 }
 
 func TestClickhouseQuoting(t *testing.T) {
