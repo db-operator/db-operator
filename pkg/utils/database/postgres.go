@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	// Don't delete below package. Used for driver "cloudsqlpostgres"
@@ -82,6 +83,10 @@ func (p Postgres) sslMode() string {
 	return postgresDefaultSSLMode
 }
 
+func quoteDsnValue(value string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
+}
+
 func (p Postgres) getDbConn(dbname, user, password string) (*sql.DB, error) {
 	var db *sql.DB
 	var sqldriver string
@@ -93,7 +98,7 @@ func (p Postgres) getDbConn(dbname, user, password string) (*sql.DB, error) {
 		sqldriver = "postgres"
 	}
 
-	dataSourceName := fmt.Sprintf("host=%s port=%d dbname=%s user=%s password=%s sslmode=%s", p.Host, p.Port, dbname, user, password, p.sslMode())
+	dataSourceName := fmt.Sprintf("host=%s port=%d dbname=%s user=%s password=%s sslmode=%s", p.Host, p.Port, quoteDsnValue(dbname), quoteDsnValue(user), quoteDsnValue(password), p.sslMode())
 	db, err := sql.Open(sqldriver, dataSourceName)
 	if err != nil {
 		return nil, fmt.Errorf("sql.Open: %v", err)
@@ -510,7 +515,7 @@ func (p Postgres) updateUser(ctx context.Context, admin *DatabaseUser, user *Dat
 	} else {
 		err := p.executeExec(ctx, "postgres", update, admin)
 		if err != nil {
-			log.Error(err, "failed updating postgres user", "query", update)
+			log.Error(err, "failed updating postgres user", "username", user.Username)
 			return err
 		}
 	}
