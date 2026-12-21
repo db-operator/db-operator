@@ -79,6 +79,11 @@ func (Dummy) ParseAdminCredentials(ctx context.Context, data map[string][]byte) 
 	panic("unimplemented")
 }
 
+// UpdateAdminPassword implements Database.
+func (Dummy) UpdateAdminPassword(ctx context.Context, admin *DatabaseUser, newPassword string) error {
+	panic("unimplemented")
+}
+
 // createDatabase implements Database.
 func (Dummy) createDatabase(ctx context.Context, admin *DatabaseUser) error {
 	panic("unimplemented")

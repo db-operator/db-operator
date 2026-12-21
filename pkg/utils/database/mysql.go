@@ -62,6 +62,15 @@ func mysqlQuoteLiteral(s string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(s) + "'"
 }
 
+func mysqlUpdatePasswordQuery(username, password string) string {
+	return fmt.Sprintf("ALTER USER %s IDENTIFIED BY %s;", mysqlQuoteIdentifier(username), mysqlQuoteLiteral(password))
+}
+
+// UpdateAdminPassword implements Database. The query holds the password, so it is never logged.
+func (m Mysql) UpdateAdminPassword(ctx context.Context, admin *DatabaseUser, newPassword string) error {
+	return m.executeQuery(ctx, mysqlUpdatePasswordQuery(admin.Username, newPassword), admin)
+}
+
 // Internal helpers, these functions are not part for the `Database` interface
 
 func (m Mysql) sslMode() string {

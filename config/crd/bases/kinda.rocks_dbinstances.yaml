@@ -119,6 +119,30 @@ spec:
                             type: object
                         type: object
                     type: object
+                  rotation:
+                    description: |-
+                      Rotation makes the operator rotate the admin password. The username and password
+                      above are then only used to create the secret that the operator manages.
+                    properties:
+                      enabled:
+                        type: boolean
+                      interval:
+                        default: 720h
+                        description: How often the password is rotated.
+                        type: string
+                      secret:
+                        description: |-
+                          The secret that holds the credentials managed by the operator. Defaults to
+                          `<dbinstance name>-admin` in the namespace of the operator.
+                        properties:
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                        type: object
+                    required:
+                    - enabled
+                    type: object
                   username:
                     description: ValueSource is a helper struct to let users either
                       provide a value directly or fetch a value from Secret/ConfigMap.
@@ -377,6 +401,15 @@ spec:
           status:
             description: status defines the observed state of DbInstance
             properties:
+              adminSecret:
+                description: AdminSecret is the secret with the admin credentials
+                  managed by the operator, when rotation is enabled.
+                properties:
+                  name:
+                    type: string
+                  namespace:
+                    type: string
+                type: object
               conditions:
                 description: |-
                   conditions represent the current state of the DbInstance resource.
@@ -473,6 +506,11 @@ spec:
                   - role
                   type: object
                 type: array
+              lastAdminRotationTime:
+                description: LastAdminRotationTime is when the admin password was
+                  rotated for the last time.
+                format: date-time
+                type: string
               mainEndpoint:
                 description: MainEndpoint contains information about the host and
                   port of this instance.

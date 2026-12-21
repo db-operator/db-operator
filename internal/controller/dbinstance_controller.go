@@ -50,6 +50,7 @@ var (
 	conditionTypeEndpointFound      = "EndpointFound"
 	conditionTypeHealthy            = "Healthy"
 	conditionTypeGrantRulesVerified = "GrantRulesVerified"
+	conditionTypeAdminRotated       = "AdminPasswordRotated"
 )
 
 // DbInstanceReconciler reconciles a DbInstance object
@@ -63,7 +64,7 @@ type DbInstanceReconciler struct {
 //+kubebuilder:rbac:groups=kinda.rocks,resources=dbinstances,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=kinda.rocks,resources=dbinstances/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=kinda.rocks,resources=dbinstances/finalizers,verbs=update
-//+kubebuilder:rbac:groups="",resources=secrets;configmaps,verbs=get;list;watch;update;patch
+//+kubebuilder:rbac:groups="",resources=secrets;configmaps,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups="events.k8s.io",resources=events,verbs=get;list;watch;update;patch;create
 
 func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -157,6 +158,35 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		log.Error(err, "Failed to create database interface")
 		return ctrl.Result{}, err
+	}
+
+	if helpers.RotationEnabled(dbin) {
+		rotated, err := helpers.ReconcileAdminCredentials(ctx, r.Client, r.Scheme(), dbin, db, time.Now())
+		if err != nil {
+			log.Error(err, "Failed to reconcile the admin credentials")
+			dbin.Status.Ready = false
+			meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
+				Type:    conditionTypeAdminRotated,
+				Status:  metav1.ConditionFalse,
+				Reason:  "RotationFailed",
+				Message: err.Error(),
+			})
+			return ctrl.Result{}, err
+		}
+		dbuser = rotated.Admin
+		lastRotation := metav1.NewTime(rotated.LastRotation)
+		dbin.Status.LastAdminRotationTime = &lastRotation
+		dbin.Status.AdminSecret = &kindav1.DbInstanceManagedSecret{Name: rotated.SecretRef.Name, Namespace: rotated.SecretRef.Namespace}
+		meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
+			Type:    conditionTypeAdminRotated,
+			Status:  metav1.ConditionTrue,
+			Reason:  "AdminCredentialsManaged",
+			Message: fmt.Sprintf("The next rotation is due at %s", rotated.NextRotation.UTC().Format(time.RFC3339)),
+		})
+	} else {
+		dbin.Status.AdminSecret = nil
+		dbin.Status.LastAdminRotationTime = nil
+		meta.RemoveStatusCondition(&dbin.Status.Conditions, conditionTypeAdminRotated)
 	}
 
 	if dbin.Status.Version == "" || time.Now().After(time.Unix(dbin.Status.VersionTTL, 10)) {
@@ -371,25 +401,8 @@ func (r *DbInstanceReconciler) labelReferencedResources(ctx context.Context, dbi
 
 // fetchCredentials retrieves the database credentials from the specified sources in the DbInstance spec.
 func (r *DbInstanceReconciler) fetchCredentials(ctx context.Context, dbin *kindav1.DbInstance) (*database.DatabaseUser, error) {
-	log := log.FromContext(ctx)
-	log.V(2).Info("Fetching credentials from source")
-
-	username, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Username)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch username from source: %w", err)
-	}
-
-	password, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Password)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch password from source: %w", err)
-	}
-
-	dbuser := &database.DatabaseUser{
-		Username: username,
-		Password: password,
-	}
-
-	return dbuser, nil
+	log.FromContext(ctx).V(2).Info("Fetching credentials from source")
+	return helpers.AdminCredentials(ctx, r.Client, dbin)
 }
 
 func (r *DbInstanceReconciler) fetchEndpoint(ctx context.Context, dbin *kindav1.DbInstance) (*dbinstance.Generic, error) {

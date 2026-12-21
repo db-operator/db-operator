@@ -69,10 +69,35 @@ type DbInstanceBackupRule struct {
 	Cron           string `json:"cron"`
 }
 
+// DbInstanceAuthRotation configures the rotation of the admin password.
+type DbInstanceAuthRotation struct {
+	Enabled bool `json:"enabled"`
+	// How often the password is rotated.
+	// +kubebuilder:default="720h"
+	// +optional
+	Interval metav1.Duration `json:"interval,omitempty"`
+	// The secret that holds the credentials managed by the operator. Defaults to
+	// `<dbinstance name>-admin` in the namespace of the operator.
+	// +optional
+	Secret *DbInstanceManagedSecret `json:"secret,omitempty"`
+}
+
+// DbInstanceManagedSecret points to a secret that is created and owned by the operator.
+type DbInstanceManagedSecret struct {
+	// +optional
+	Name string `json:"name,omitempty"`
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+}
+
 // DbInstanceAuth defines the authentication information for a database instance.
 type DbInstanceAuth struct {
 	Username *ValueSource `json:"username,omitempty"`
 	Password *ValueSource `json:"password,omitempty"`
+	// Rotation makes the operator rotate the admin password. The username and password
+	// above are then only used to create the secret that the operator manages.
+	// +optional
+	Rotation *DbInstanceAuthRotation `json:"rotation,omitempty"`
 	// Will be supported in the future, but not yet implemented
 	// Certificate *ValueSource `json:"certificate,omitempty"`
 }
@@ -129,6 +154,12 @@ type DbInstanceStatus struct {
 	// +optional
 	ReadOnlyEndpoint *DbInstanceServerData `json:"readOnlyEndpoint,omitempty"`
 	Ready            bool                  `json:"ready,omitempty"`
+	// AdminSecret is the secret with the admin credentials managed by the operator, when rotation is enabled.
+	// +optional
+	AdminSecret *DbInstanceManagedSecret `json:"adminSecret,omitempty"`
+	// LastAdminRotationTime is when the admin password was rotated for the last time.
+	// +optional
+	LastAdminRotationTime *metav1.Time `json:"lastAdminRotationTime,omitempty"`
 	// WatchedResources is a list of resources that are being watched by the db-operator for this instance.
 	WatchedResources []string               `json:"watchedResources,omitempty"`
 	NamespaceFilters []string               `json:"namespaceFilters,omitempty"`

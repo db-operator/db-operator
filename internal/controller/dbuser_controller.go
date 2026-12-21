@@ -479,19 +479,7 @@ func parseDbUserSecretData(engine string, data map[string][]byte) (database.Cred
 }
 
 func (r *DbUserReconciler) getAdminCredentials(ctx context.Context, instance *kindav1.DbInstance) (*database.DatabaseUser, error) {
-	username, err := helpers.GetValueFromSource(ctx, r.Client, instance.Spec.Auth.Username)
-	if err != nil {
-		return nil, err
-	}
-	password, err := helpers.GetValueFromSource(ctx, r.Client, instance.Spec.Auth.Password)
-	if err != nil {
-		return nil, err
-	}
-
-	return &database.DatabaseUser{
-		Username: username,
-		Password: password,
-	}, nil
+	return helpers.AdminCredentials(ctx, r.Client, instance)
 }
 
 // If dbuser has a deletion timestamp, this function will remove all the templated fields from

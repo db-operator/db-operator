@@ -47,6 +47,18 @@ func clickhouseQuoteString(value string) string {
 	return "'" + strings.NewReplacer("\\", "\\\\", "'", "\\'").Replace(value) + "'"
 }
 
+func (c Clickhouse) updatePasswordQuery(username, password string) string {
+	return fmt.Sprintf(
+		"ALTER USER %s%s IDENTIFIED WITH sha256_password BY %s",
+		clickhouseQuoteIdent(username), c.onCluster(), clickhouseQuoteString(password),
+	)
+}
+
+// UpdateAdminPassword implements Database. The query holds the password, so it is never logged.
+func (c Clickhouse) UpdateAdminPassword(ctx context.Context, admin *DatabaseUser, newPassword string) error {
+	return c.executeQuery(ctx, c.updatePasswordQuery(admin.Username, newPassword), admin)
+}
+
 func (c Clickhouse) onCluster() string {
 	if c.Cluster == "" {
 		return ""
