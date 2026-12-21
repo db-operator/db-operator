@@ -83,6 +83,28 @@ func (p Postgres) sslMode() string {
 	return postgresDefaultSSLMode
 }
 
+func postgresQuoteIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+// postgresQuoteLiteral doubles quotes and backslashes, the latter is only
+// needed on servers that have standard_conforming_strings turned off.
+func postgresQuoteLiteral(s string) string {
+	if strings.Contains(s, `\`) {
+		return "E'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(s) + "'"
+	}
+	return "'" + strings.ReplaceAll(s, `'`, `''`) + "'"
+}
+
+func postgresUpdatePasswordQuery(username, password string) string {
+	return fmt.Sprintf("ALTER ROLE %s WITH ENCRYPTED PASSWORD %s;", postgresQuoteIdent(username), postgresQuoteLiteral(password))
+}
+
+// UpdateAdminPassword implements Database. The query holds the password, so it is never logged.
+func (p Postgres) UpdateAdminPassword(ctx context.Context, admin *DatabaseUser, newPassword string) error {
+	return p.executeExec(ctx, "postgres", postgresUpdatePasswordQuery(admin.Username, newPassword), admin)
+}
+
 func quoteDsnValue(value string) string {
 	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(value) + "'"
 }

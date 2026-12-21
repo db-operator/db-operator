@@ -265,6 +265,32 @@ spec:
       skip-verify: false
 ```
 
+### Admin password rotation
+
+With `auth.rotation.enabled`, the configured username and password are used only once, to create a secret that the operator owns. From then on the operator logs in with that secret and changes the admin password every `interval` (default `720h`).
+
+```yaml
+spec:
+  auth:
+    username:
+      value: postgres
+    password:
+      valueFrom:
+        secretKeyRef:
+          name: initial-admin
+          namespace: db-operator
+          key: password
+    rotation:
+      enabled: true
+      interval: 168h
+      # optional, defaults to <dbinstance name>-admin in the operator namespace
+      secret:
+        name: main-admin
+        namespace: db-operator
+```
+
+The new password is stored in the `pending-password` key before it is applied, so an interrupted rotation is finished on the next reconcile. The initial secret is not updated, so it stops working after the first rotation.
+
 ### DbInstance Status
 
 DbInstance status contains some information about Database server:

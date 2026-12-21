@@ -802,20 +802,7 @@ func (r *DatabaseReconciler) getAdminSecret(ctx context.Context, dbcr *kindav1be
 		return nil, err
 	}
 
-	username, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Username)
-	if err != nil {
-		return nil, err
-	}
-	password, err := helpers.GetValueFromSource(ctx, r.Client, dbin.Spec.Auth.Password)
-	if err != nil {
-		return nil, err
-	}
-	dbuser := &database.DatabaseUser{
-		Username: username,
-		Password: password,
-	}
-
-	return dbuser, nil
+	return helpers.AdminCredentials(ctx, r.Client, dbin)
 }
 
 func (r *DatabaseReconciler) manageError(ctx context.Context, dbcr *kindav1beta1.Database, issue error, phase string) (reconcile.Result, error) {

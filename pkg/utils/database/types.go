@@ -68,6 +68,8 @@ type Database interface {
 	QueryAsUser(ctx context.Context, query string, user *DatabaseUser) (string, error)
 	ListDatabases(ctx context.Context, user *DatabaseUser) ([]string, error)
 	ListUsers(ctx context.Context, user *DatabaseUser) ([]string, error)
+	// UpdateAdminPassword changes the password of the admin user, logged in with the current one.
+	UpdateAdminPassword(ctx context.Context, admin *DatabaseUser, newPassword string) error
 	createDatabase(ctx context.Context, admin *DatabaseUser) error
 	deleteDatabase(ctx context.Context, admin *DatabaseUser) error
 	createOrUpdateUser(ctx context.Context, admin *DatabaseUser, user *DatabaseUser) error
