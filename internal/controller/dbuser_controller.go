@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/db-operator/db-operator/v2/internal/controller/helpers"
 	commonhelper "github.com/db-operator/db-operator/v2/internal/helpers/common"
 	dbhelper "github.com/db-operator/db-operator/v2/internal/helpers/database"
-	kubehelper "github.com/db-operator/db-operator/v2/internal/helpers/kube"
 	"github.com/db-operator/db-operator/v2/internal/utils/templates"
 	"github.com/db-operator/db-operator/v2/pkg/consts"
 	"github.com/db-operator/db-operator/v2/pkg/utils/database"
@@ -51,7 +51,6 @@ type DbUserReconciler struct {
 	Interval     time.Duration
 	Recorder     events.EventRecorder
 	CheckChanges bool
-	kubeHelper   *kubehelper.KubeHelper
 }
 
 // +kubebuilder:rbac:groups=kinda.rocks,resources=dbusers,verbs=get;list;watch;create;update;patch;delete
@@ -74,24 +73,32 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return reconcileResult, nil
 		}
 		// Error reading the object - requeue the request.
-		log.Error(err, "Couldn't get a DbUser resource")
+		log.Error(err, "Couldn't get a resource")
 		return reconcileResult, err
 	}
 
+	original := dbusercr.DeepCopy()
+	// If a reconciliation loop doesn't finish successfully,
+	// the status will be set to false
+	dbusercr.Status.Status = false
 	// Update object status always when function exit abnormally or through a panic.
 	defer func() {
-		if err := r.Status().Update(ctx, dbusercr); err != nil {
-			log.Error(err, "Failed to update status")
+		if !reflect.DeepEqual(original.Status, dbusercr.Status) {
+			if err := r.Status().Patch(
+				ctx,
+				dbusercr,
+				client.MergeFrom(original),
+			); err != nil {
+				log.Error(err, "failed to update status")
+			}
 		}
 	}()
-
-	// Init the kubehelper object
-	r.kubeHelper = kubehelper.NewKubeHelper(r.Client, r.Recorder, dbusercr)
 
 	// Get the DB by the reference provided in the manifest
 	dbcr := &kindav1beta1.Database{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: dbusercr.Spec.DatabaseRef}, dbcr); err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		log.Error(err, "Couldn't get a database resource")
+		return ctrl.Result{}, err
 	}
 	if dbusercr.IsDeleted() {
 		return r.handleDbUserDelete(ctx, dbusercr, dbcr)
@@ -100,16 +107,17 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
+			// Is secret doesn't exist,
 			dbName := fmt.Sprintf("%s-%s", dbusercr.Namespace, dbusercr.Spec.DatabaseRef)
 			secretData, err := dbhelper.GenerateDatabaseSecretData(dbusercr.ObjectMeta, dbcr.Status.Engine, dbName, dbusercr.Spec.ExistingUser)
 			if err != nil {
-				log.Error(err, "Could not generate credentials for database")
-				return r.manageError(ctx, dbusercr, err)
+				log.Error(err, "Could not generate credentials for dbuser")
+				return ctrl.Result{}, nil
 			}
 			userSecret = kci.SecretBuilder(dbusercr.Spec.SecretName, dbusercr.Namespace, secretData)
 		} else {
-			log.Error(err, "Could not get database secret")
-			return r.manageError(ctx, dbusercr, err)
+			log.Error(err, "Could not get a secret with credentials")
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -231,11 +239,12 @@ func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	return reconcileResult, nil
 }
 
+// handleDbUserDelete deletes a user from the instance
+// and cleans up the finalizers from the databases
 func (r *DbUserReconciler) handleDbUserDelete(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) (reconcile.Result, error) {
-	reconcileResult := reconcile.Result{RequeueAfter: r.Interval}
 	finalizer := "dbuser." + dbusercr.Name
 	if !commonhelper.ContainsString(dbusercr.Finalizers, finalizer) {
-		return reconcileResult, nil
+		return ctrl.Result{}, nil
 	}
 
 	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
