@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"time"
 
@@ -35,22 +37,36 @@ import (
 	"github.com/db-operator/db-operator/v2/pkg/utils/kci"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
+var (
+	conditionTypeDatabaseFound     = "DatabaseFound"
+	conditionTypeDatabaseReady     = "DatabaseReady"
+	conditionTypeInstanceFound     = "InstanceFound"
+	conditionTypePrivilegesAllowed = "PrivilegesAllowed"
+	conditionTypeUserSynced        = "UserSynced"
+	conditionTypeTemplatesRendered = "TemplatesRendered"
+)
+
+const dbUserKind = "DbUser"
+
 // DbUserReconciler reconciles a DbUser object
 type DbUserReconciler struct {
 	client.Client
-	Scheme       *runtime.Scheme
-	Interval     time.Duration
-	Recorder     events.EventRecorder
-	CheckChanges bool
+	Scheme   *runtime.Scheme
+	Interval time.Duration
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=kinda.rocks,resources=dbusers,verbs=get;list;watch;create;update;patch;delete
@@ -60,250 +76,404 @@ type DbUserReconciler struct {
 // Reconcile a DbUser object
 func (r *DbUserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := log.FromContext(ctx)
-	reconcilePeriod := r.Interval
-	reconcileResult := reconcile.Result{RequeueAfter: reconcilePeriod}
+	reconcileRequeue := reconcile.Result{RequeueAfter: r.Interval}
 
 	dbusercr := &kindav1beta1.DbUser{}
-	err := r.Get(ctx, req.NamespacedName, dbusercr)
-	if err != nil {
+	if err := r.Get(ctx, req.NamespacedName, dbusercr); err != nil {
 		if k8serrors.IsNotFound(err) {
-			// Requested object not found, could have been deleted after reconcile request.
+			// Request object not found, could have been deleted after reconcile request.
 			// Owned objects are automatically garbage collected. For additional cleanup logic use finalizers.
 			// Return and don't requeue
-			return reconcileResult, nil
+			return ctrl.Result{}, nil
 		}
 		// Error reading the object - requeue the request.
-		log.Error(err, "Couldn't get a resource")
-		return reconcileResult, err
+		return ctrl.Result{}, err
 	}
 
 	original := dbusercr.DeepCopy()
-	// If a reconciliation loop doesn't finish successfully,
-	// the status will be set to false
-	dbusercr.Status.Status = false
-	// Update object status always when function exit abnormally or through a panic.
+
+	// Always patch the resource after the reconcile function.
 	defer func() {
 		if !reflect.DeepEqual(original.Status, dbusercr.Status) {
-			if err := r.Status().Patch(
-				ctx,
-				dbusercr,
-				client.MergeFrom(original),
-			); err != nil {
-				log.Error(err, "failed to update status")
+			err := r.Status().Patch(ctx, dbusercr, client.MergeFrom(original))
+			// A deleted DbUser is gone once its finalizer is removed
+			if client.IgnoreNotFound(err) != nil {
+				log.Error(err, "Failed to update status")
 			}
 		}
 	}()
 
-	// Get the DB by the reference provided in the manifest
+	// If a reconciliation loop doesn't finish successfully,
+	// the status will be set to false
+	dbusercr.Status.Status = false
+
 	dbcr := &kindav1beta1.Database{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: req.Namespace, Name: dbusercr.Spec.DatabaseRef}, dbcr); err != nil {
-		log.Error(err, "Couldn't get a database resource")
+	if err := r.Get(ctx, types.NamespacedName{Namespace: dbusercr.Namespace, Name: dbusercr.Spec.DatabaseRef}, dbcr); err != nil {
+		log.Error(err, "Failed to get the database")
+		r.setConditionFalse(dbusercr, conditionTypeDatabaseFound, "DatabaseNotFound", err)
 		return ctrl.Result{}, err
 	}
-	if dbusercr.IsDeleted() {
-		return r.handleDbUserDelete(ctx, dbusercr, dbcr)
-	}
+	r.setConditionTrue(dbusercr, conditionTypeDatabaseFound, "DatabaseFound", "Database is found")
 
-	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
-	if err != nil {
-		if k8serrors.IsNotFound(err) {
-			// Is secret doesn't exist,
-			dbName := fmt.Sprintf("%s-%s", dbusercr.Namespace, dbusercr.Spec.DatabaseRef)
-			secretData, err := dbhelper.GenerateDatabaseSecretData(dbusercr.ObjectMeta, dbcr.Status.Engine, dbName, dbusercr.Spec.ExistingUser)
-			if err != nil {
-				log.Error(err, "Could not generate credentials for dbuser")
-				return ctrl.Result{}, nil
-			}
-			userSecret = kci.SecretBuilder(dbusercr.Spec.SecretName, dbusercr.Namespace, secretData)
-		} else {
-			log.Error(err, "Could not get a secret with credentials")
+	if dbusercr.IsDeleted() {
+		if err := r.deleteDbUser(ctx, dbusercr, dbcr); err != nil {
+			log.Error(err, "Failed to delete the user")
+			r.setConditionFalse(dbusercr, conditionTypeUserSynced, "DeletionFailed", err)
 			return ctrl.Result{}, err
 		}
-	}
-
-	// Apply extra metadata from the DbUser credentials spec to the
-	// user credentials Secret before it is created or updated. This
-	// allows users to configure labels and annotations that are
-	// required by external controllers such as secret reflectors.
-	if dbusercr.Spec.Credentials.Metadata != nil {
-		meta := dbusercr.Spec.Credentials.Metadata
-		if len(meta.ExtraLabels) > 0 {
-			if userSecret.Labels == nil {
-				userSecret.Labels = map[string]string{}
-			}
-			for k, v := range meta.ExtraLabels {
-				userSecret.Labels[k] = v
-			}
-		}
-		if len(meta.ExtraAnnotations) > 0 {
-			if userSecret.Annotations == nil {
-				userSecret.Annotations = map[string]string{}
-			}
-			for k, v := range meta.ExtraAnnotations {
-				userSecret.Annotations[k] = v
-			}
-		}
-	}
-
-	// Make sure the secret is reflecting the actual desired state
-	err = r.kubeHelper.HandleCreateOrUpdate(ctx, userSecret)
-	if err != nil {
-		// failed to create secret
-		return r.manageError(ctx, dbusercr, err)
-	}
-
-	creds, err := parseDbUserSecretData(dbcr.Status.Engine, userSecret.Data)
-	if err != nil {
-		return r.manageError(ctx, dbusercr, err)
-	}
-	if dbusercr.Status.Status && dbusercr.Status.UserName == "" {
-		dbusercr.Status.UserName = creds.Username
-	}
-
-	// If we don't check for changes, status should be false on each reconciliation
-	if !r.CheckChanges || isDbUserChanged(dbusercr, userSecret) {
-		dbusercr.Status.Status = false
-	}
-
-	if !dbusercr.Status.Status {
-		instance := &kindav1.DbInstance{}
-		if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-			return r.manageError(ctx, dbusercr, err)
-		}
-		// Check if chosen ExtraPrivileges are allowed on the instance
-		for _, priv := range dbusercr.Spec.ExtraPrivileges {
-			isRoleAllowed, err := helpers.CheckAllowedPrivileges(priv, dbusercr.Namespace, instance.Spec.AllowedPrivileges)
-			if err != nil {
-				return r.manageError(ctx, dbusercr, err)
-			}
-			if !isRoleAllowed {
-				err := fmt.Errorf("role %s is not allowed on the instance %s", priv, instance.Name)
-				return r.manageError(ctx, dbusercr, err)
-			}
-		}
-		db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, creds, instance)
-		if err != nil {
-			// failed to determine database type
-			return r.manageError(ctx, dbusercr, err)
-		}
-
-		existingUser := configureDbUser(ctx, dbusercr, dbuser, creds)
-
-		adminCred, err := r.getAdminCredentials(ctx, instance)
-		if err != nil {
-			// failed to get admin credentials
-			return r.manageError(ctx, dbusercr, err)
-		}
-
-		if !dbcr.Status.Status {
-			err := fmt.Errorf("database %s is not ready yet", dbcr.Name)
-			return r.manageError(ctx, dbusercr, err)
-		}
-
-		// If allow existing is set to true, always execute UpdateOrCreate,
-		// otherwise follow the old logic
-		if existingUser {
-			log.Info("existing user management is allowed")
-			if err := database.SetPermissions(ctx, db, dbuser, adminCred); err != nil {
-				return r.manageError(ctx, dbusercr, err)
-			}
-			if err = r.addFinalizers(ctx, dbusercr, dbcr); err != nil {
-				return r.manageError(ctx, dbusercr, err)
-			}
-			dbusercr.Status.Created = true
-		} else {
-			if !dbusercr.Status.Created {
-				log.Info("creating a user", "name", dbusercr.GetName())
-				if err := database.CreateUser(ctx, db, dbuser, adminCred); err != nil {
-					return r.manageError(ctx, dbusercr, err)
-				}
-				if err = r.addFinalizers(ctx, dbusercr, dbcr); err != nil {
-					return r.manageError(ctx, dbusercr, err)
-				}
-				dbusercr.Status.Created = true
-			} else {
-				log.Info("updating a user", "name", dbusercr.GetName())
-				if err := database.UpdateUser(ctx, db, dbuser, adminCred); err != nil {
-					return r.manageError(ctx, dbusercr, err)
-				}
-			}
-		}
-		if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil {
-			return r.manageError(ctx, dbusercr, err)
-		}
-		dbusercr.Status.OperatorVersion = commonhelper.OperatorVersion
-		dbusercr.Status.Status = true
-		dbusercr.Status.DatabaseName = dbusercr.Spec.DatabaseRef
-		dbusercr.Status.UserName = creds.Username
-	}
-	return reconcileResult, nil
-}
-
-// handleDbUserDelete deletes a user from the instance
-// and cleans up the finalizers from the databases
-func (r *DbUserReconciler) handleDbUserDelete(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) (reconcile.Result, error) {
-	finalizer := "dbuser." + dbusercr.Name
-	if !commonhelper.ContainsString(dbusercr.Finalizers, finalizer) {
 		return ctrl.Result{}, nil
 	}
 
-	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
-	if err != nil && !k8serrors.IsNotFound(err) {
-		return r.manageError(ctx, dbusercr, err)
+	// It's a normal state while the database is being created, so it's not an error
+	if !dbcr.Status.Status {
+		err := fmt.Errorf("database %s is not ready yet", dbcr.Name)
+		r.setConditionFalse(dbusercr, conditionTypeDatabaseReady, "DatabaseNotReady", err)
+		return reconcileRequeue, nil
 	}
+	r.setConditionTrue(dbusercr, conditionTypeDatabaseReady, "DatabaseReady", "Database is ready")
+
+	instance := &kindav1.DbInstance{}
+	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
+		log.Error(err, "Failed to get the instance")
+		r.setConditionFalse(dbusercr, conditionTypeInstanceFound, "InstanceNotFound", err)
+		return ctrl.Result{}, err
+	}
+	adminCred, err := r.getAdminCredentials(ctx, instance)
+	if err != nil {
+		log.Error(err, "Failed to get admin credentials")
+		r.setConditionFalse(dbusercr, conditionTypeInstanceFound, "AdminCredentialsUnavailable", err)
+		return ctrl.Result{}, err
+	}
+	r.setConditionTrue(dbusercr, conditionTypeInstanceFound, "InstanceFound", "Instance and its admin credentials are found")
+
+	if err := checkExtraPrivileges(dbusercr, instance); err != nil {
+		log.Error(err, "Extra privileges are not allowed")
+		r.setConditionFalse(dbusercr, conditionTypePrivilegesAllowed, "PrivilegesNotAllowed", err)
+		return ctrl.Result{}, err
+	}
+	r.setConditionTrue(dbusercr, conditionTypePrivilegesAllowed, "PrivilegesAllowed", "Extra privileges are allowed on the instance")
+
+	userSecret, err := r.ensureDbUserSecret(ctx, dbusercr, dbcr)
+	if err != nil {
+		log.Error(err, "Failed to ensure the credentials secret")
+		r.setConditionFalse(dbusercr, conditionTypeCredentialsFound, "SecretUnavailable", err)
+		return ctrl.Result{}, err
+	}
+	creds, err := parseDbUserSecretData(dbcr.Status.Engine, userSecret.Data)
+	if err != nil {
+		log.Error(err, "Failed to parse the credentials secret")
+		r.setConditionFalse(dbusercr, conditionTypeCredentialsFound, "SecretInvalid", err)
+		return ctrl.Result{}, err
+	}
+	r.setConditionTrue(dbusercr, conditionTypeCredentialsFound, "CredentialsAvailable", "Credentials secret is ready")
+
+	db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, creds, instance)
+	if err != nil {
+		log.Error(err, "Failed to build the database connection data")
+		r.setConditionFalse(dbusercr, conditionTypeUserSynced, "ConnectionDataInvalid", err)
+		return ctrl.Result{}, err
+	}
+	existingUser := configureDbUser(ctx, dbusercr, dbuser, creds)
+
+	_, forced := dbusercr.Annotations[consts.DATABASE_FORCE_FULL_RECONCILE]
+	mustSync := forced || !isDbUserInSync(original, userSecret)
+	// The password of an existing user is unknown, so it can't log in to be checked
+	if !mustSync && !existingUser {
+		if err := db.CheckStatus(ctx, dbuser); err != nil {
+			log.Info("Health check failed, syncing the user", "error", err.Error())
+			mustSync = true
+		}
+	}
+
+	if mustSync {
+		if err := r.syncDbUser(ctx, dbusercr, dbcr, db, dbuser, adminCred, existingUser); err != nil {
+			log.Error(err, "Failed to sync the user")
+			r.setConditionFalse(dbusercr, conditionTypeUserSynced, "SyncFailed", err)
+			return ctrl.Result{}, err
+		}
+		// Removed only after a successful sync, so a failed pass keeps forcing
+		if forced {
+			if err := r.removeAnnotation(ctx, dbusercr, consts.DATABASE_FORCE_FULL_RECONCILE); err != nil {
+				log.Error(err, "Failed to remove the force reconcile annotation")
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	r.setConditionTrue(dbusercr, conditionTypeUserSynced, "UserSynced", "User is synced with the database")
+
+	if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil {
+		log.Error(err, "Failed to render templated credentials")
+		r.setConditionFalse(dbusercr, conditionTypeTemplatesRendered, "TemplatesFailed", err)
+		return ctrl.Result{}, err
+	}
+	r.setConditionTrue(dbusercr, conditionTypeTemplatesRendered, "TemplatesRendered", "Templated credentials are rendered")
+
+	dbusercr.Status.OperatorVersion = commonhelper.OperatorVersion
+	dbusercr.Status.DatabaseName = dbusercr.Spec.DatabaseRef
+	dbusercr.Status.UserName = creds.Username
+	dbusercr.Status.AccessType = dbusercr.Spec.AccessType
+	dbusercr.Status.ExtraPrivileges = dbusercr.Spec.ExtraPrivileges
+	dbusercr.Status.GrantToAdmin = dbusercr.Spec.GrantToAdmin
+	dbusercr.Status.ExistingUser = dbusercr.Spec.ExistingUser
+	dbusercr.Status.SecretChecksum = commonhelper.GenerateChecksumSecretValue(userSecret)
+	dbusercr.Status.Status = true
+	return reconcileRequeue, nil
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *DbUserReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&kindav1beta1.DbUser{}).
+		Watches(
+			&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(findDbUserForSecret),
+		).
+		Complete(r)
+}
+
+func findDbUserForSecret(_ context.Context, secret client.Object) []reconcile.Request {
+	labels := secret.GetLabels()
+	if labels[consts.USED_BY_KIND_LABEL_KEY] != dbUserKind {
+		return nil
+	}
+	name, ok := labels[consts.USED_BY_NAME_LABEL_KEY]
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{
+		{NamespacedName: types.NamespacedName{Namespace: secret.GetNamespace(), Name: name}},
+	}
+}
+
+// isDbUserInSync reports whether the user in the database matches the spec and the secret,
+// which is true when they are equal to what the last successful reconciliation applied.
+// It must be given the DbUser as it was read, before the reconciliation changed its status.
+func isDbUserInSync(dbusercr *kindav1beta1.DbUser, userSecret *corev1.Secret) bool {
+	status := dbusercr.Status
+	spec := dbusercr.Spec
+	return status.Status &&
+		status.DatabaseName == spec.DatabaseRef &&
+		status.AccessType == spec.AccessType &&
+		slices.Equal(status.ExtraPrivileges, spec.ExtraPrivileges) &&
+		status.GrantToAdmin == spec.GrantToAdmin &&
+		status.ExistingUser == spec.ExistingUser &&
+		status.SecretChecksum == commonhelper.GenerateChecksumSecretValue(userSecret)
+}
+
+func checkExtraPrivileges(dbusercr *kindav1beta1.DbUser, instance *kindav1.DbInstance) error {
+	for _, priv := range dbusercr.Spec.ExtraPrivileges {
+		allowed, err := helpers.CheckAllowedPrivileges(priv, dbusercr.Namespace, instance.Spec.AllowedPrivileges)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return fmt.Errorf("role %s is not allowed on the instance %s", priv, instance.Name)
+		}
+	}
+	return nil
+}
+
+// ensureDbUserSecret makes sure the credentials secret exists and has the desired metadata.
+// Credentials are generated only when the secret doesn't exist yet.
+func (r *DbUserReconciler) ensureDbUserSecret(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) (*corev1.Secret, error) {
+	desired, err := r.getDbUserSecret(ctx, dbusercr)
+	if k8serrors.IsNotFound(err) {
+		dbName := fmt.Sprintf("%s-%s", dbusercr.Namespace, dbusercr.Spec.DatabaseRef)
+		secretData, err := dbhelper.GenerateDatabaseSecretData(dbusercr.ObjectMeta, dbcr.Status.Engine, dbName, dbusercr.Spec.ExistingUser)
+		if err != nil {
+			return nil, err
+		}
+		desired = kci.SecretBuilder(dbusercr.Spec.SecretName, dbusercr.Namespace, secretData)
+	} else if err != nil {
+		return nil, err
+	}
+
+	// Extra metadata lets users configure labels and annotations
+	// required by external controllers, such as secret reflectors.
+	if metadata := dbusercr.Spec.Credentials.Metadata; metadata != nil {
+		if len(metadata.ExtraLabels) > 0 {
+			if desired.Labels == nil {
+				desired.Labels = map[string]string{}
+			}
+			maps.Copy(desired.Labels, metadata.ExtraLabels)
+		}
+		if len(metadata.ExtraAnnotations) > 0 {
+			if desired.Annotations == nil {
+				desired.Annotations = map[string]string{}
+			}
+			maps.Copy(desired.Annotations, metadata.ExtraAnnotations)
+		}
+	}
+
+	return r.applyDbUserSecret(ctx, dbusercr, desired)
+}
+
+// applyDbUserSecret writes the desired secret and claims it for the dbuser
+func (r *DbUserReconciler) applyDbUserSecret(ctx context.Context, dbusercr *kindav1beta1.DbUser, desired *corev1.Secret) (*corev1.Secret, error) {
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
+	_, err := helpers.CreateOrUpdateOwned(ctx, r.Client, dbusercr, dbusercr.IsCleanup(), secret, func() error {
+		secret.Data = desired.Data
+		secret.Labels = desired.Labels
+		secret.Annotations = desired.Annotations
+		return nil
+	})
+	return secret, err
+}
+
+// syncDbUser applies the user to the database
+func (r *DbUserReconciler) syncDbUser(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database, db database.Database, dbuser, adminCred *database.DatabaseUser, existingUser bool) error {
+	log := log.FromContext(ctx)
+	switch {
+	case existingUser:
+		log.Info("Setting permissions for an existing user", "user", dbuser.Username)
+		if err := database.SetPermissions(ctx, db, dbuser, adminCred); err != nil {
+			return err
+		}
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeNormal, "PermissionsGranted", "SyncUser", "Granted permissions to the existing user %s", dbuser.Username)
+	case !dbusercr.Status.Created:
+		log.Info("Creating a user", "user", dbuser.Username)
+		if err := database.CreateUser(ctx, db, dbuser, adminCred); err != nil {
+			return err
+		}
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeNormal, "UserCreated", "SyncUser", "Created the user %s", dbuser.Username)
+	default:
+		log.Info("Updating a user", "user", dbuser.Username)
+		if err := database.UpdateUser(ctx, db, dbuser, adminCred); err != nil {
+			return err
+		}
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeNormal, "UserUpdated", "SyncUser", "Updated the user %s", dbuser.Username)
+	}
+	// Set right away, so a failure below doesn't make the next pass create the user again
+	dbusercr.Status.Created = true
+
+	finalizer := dbUserFinalizer(dbusercr)
+	if err := r.addFinalizer(ctx, dbusercr, finalizer); err != nil {
+		return err
+	}
+	return r.addFinalizer(ctx, dbcr, finalizer)
+}
+
+// deleteDbUser deletes the user from the database, or revokes permissions of an existing user,
+// releases the credentials secret and removes the finalizers
+func (r *DbUserReconciler) deleteDbUser(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) error {
+	finalizer := dbUserFinalizer(dbusercr)
+	if !controllerutil.ContainsFinalizer(dbusercr, finalizer) {
+		return nil
+	}
+
+	userSecret, err := r.getDbUserSecret(ctx, dbusercr)
 	if k8serrors.IsNotFound(err) {
 		userSecret = nil
+	} else if err != nil {
+		return err
 	}
 
 	creds, err := dbUserDeleteCredentials(dbusercr, dbcr, userSecret)
 	if err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		return err
 	}
 
 	instance := &kindav1.DbInstance{}
 	if err := r.Get(ctx, types.NamespacedName{Name: dbcr.Spec.Instance}, instance); err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		return err
 	}
 	db, dbuser, err := dbhelper.FetchDatabaseData(ctx, dbcr, creds, instance)
 	if err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		return err
 	}
 	existingUser := configureDbUser(ctx, dbusercr, dbuser, creds)
 
 	adminCred, err := r.getAdminCredentials(ctx, instance)
 	if err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		return err
 	}
 
 	if userSecret != nil {
-		if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); err != nil && !k8serrors.IsNotFound(err) {
-			return r.manageError(ctx, dbusercr, err)
+		if err := r.handleTemplatedCredentials(ctx, dbcr, dbusercr, dbuser); client.IgnoreNotFound(err) != nil {
+			return err
 		}
 	}
+
 	if existingUser {
 		if err := database.RevokePermissions(ctx, db, dbuser, adminCred); err != nil {
-			return r.manageError(ctx, dbusercr, err)
+			return err
 		}
-	} else if err := database.DeleteUser(ctx, db, dbuser, adminCred); err != nil {
-		return r.manageError(ctx, dbusercr, err)
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeNormal, "PermissionsRevoked", "DeleteUser", "Revoked permissions from the existing user %s", dbuser.Username)
+	} else {
+		if err := database.DeleteUser(ctx, db, dbuser, adminCred); err != nil {
+			return err
+		}
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeNormal, "UserDeleted", "DeleteUser", "Deleted the user %s", dbuser.Username)
 	}
 
 	if userSecret != nil {
-		if err := r.kubeHelper.HandleDelete(ctx, userSecret); err != nil && !k8serrors.IsNotFound(err) {
-			return r.manageError(ctx, dbusercr, err)
+		if err := helpers.ReleaseOwned(ctx, r.Client, dbusercr, userSecret); client.IgnoreNotFound(err) != nil {
+			return err
 		}
 	}
 
-	kci.RemoveFinalizer(&dbcr.ObjectMeta, finalizer)
-	if err := r.Update(ctx, dbcr); err != nil {
-		return r.manageError(ctx, dbusercr, err)
+	if err := r.removeFinalizer(ctx, dbcr, finalizer); err != nil {
+		return err
 	}
-	kci.RemoveFinalizer(&dbusercr.ObjectMeta, finalizer)
-	if err := r.Update(ctx, dbusercr); err != nil {
-		return r.manageError(ctx, dbusercr, err)
-	}
+	return r.removeFinalizer(ctx, dbusercr, finalizer)
+}
 
-	return reconcileResult, nil
+func dbUserFinalizer(dbusercr *kindav1beta1.DbUser) string {
+	return "dbuser." + dbusercr.Name
+}
+
+// Metadata is patched on a copy, so the response doesn't overwrite the status
+// that is being built in memory during the reconciliation.
+
+func (r *DbUserReconciler) addFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
+	if controllerutil.ContainsFinalizer(obj, finalizer) {
+		return nil
+	}
+	updated := obj.DeepCopyObject().(client.Object)
+	controllerutil.AddFinalizer(updated, finalizer)
+	return r.Patch(ctx, updated, client.MergeFromWithOptions(obj, client.MergeFromWithOptimisticLock{}))
+}
+
+func (r *DbUserReconciler) removeFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
+	if !controllerutil.ContainsFinalizer(obj, finalizer) {
+		return nil
+	}
+	updated := obj.DeepCopyObject().(client.Object)
+	controllerutil.RemoveFinalizer(updated, finalizer)
+	return r.Patch(ctx, updated, client.MergeFromWithOptions(obj, client.MergeFromWithOptimisticLock{}))
+}
+
+func (r *DbUserReconciler) removeAnnotation(ctx context.Context, obj client.Object, key string) error {
+	updated := obj.DeepCopyObject().(client.Object)
+	annotations := maps.Clone(updated.GetAnnotations())
+	delete(annotations, key)
+	updated.SetAnnotations(annotations)
+	return r.Patch(ctx, updated, client.MergeFrom(obj))
+}
+
+func (r *DbUserReconciler) setConditionTrue(dbusercr *kindav1beta1.DbUser, conditionType, reason, message string) {
+	meta.SetStatusCondition(&dbusercr.Status.Conditions, metav1.Condition{
+		Type:               conditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: dbusercr.Generation,
+	})
+}
+
+// setConditionFalse emits a warning only when the condition becomes false,
+// so a failure that is retried doesn't produce an event on every attempt.
+func (r *DbUserReconciler) setConditionFalse(dbusercr *kindav1beta1.DbUser, conditionType, reason string, err error) {
+	if !meta.IsStatusConditionFalse(dbusercr.Status.Conditions, conditionType) {
+		r.Recorder.Eventf(dbusercr, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", err.Error())
+	}
+	meta.SetStatusCondition(&dbusercr.Status.Conditions, metav1.Condition{
+		Type:               conditionType,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            err.Error(),
+		ObservedGeneration: dbusercr.Generation,
+	})
 }
 
 func dbUserDeleteCredentials(dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database, userSecret *corev1.Secret) (database.Credentials, error) {
@@ -372,24 +542,6 @@ func configureDbUser(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbuser 
 	return existingUser
 }
 
-// SetupWithManager sets up the controller with the Manager.
-func (r *DbUserReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&kindav1beta1.DbUser{}).
-		Complete(r)
-}
-
-func isDbUserChanged(dbucr *kindav1beta1.DbUser, userSecret *corev1.Secret) bool {
-	annotations := dbucr.GetAnnotations()
-	hash, err := kci.GenerateChecksum(dbucr.Spec)
-	// just in case
-	if err != nil {
-		return true
-	}
-	return annotations["checksum/spec"] != hash ||
-		annotations["checksum/secret"] != commonhelper.GenerateChecksumSecretValue(userSecret)
-}
-
 func (r *DbUserReconciler) getDbUserSecret(ctx context.Context, dbucr *kindav1beta1.DbUser) (*corev1.Secret, error) {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{
@@ -402,20 +554,6 @@ func (r *DbUserReconciler) getDbUserSecret(ctx context.Context, dbucr *kindav1be
 	}
 
 	return secret, nil
-}
-
-func (r *DbUserReconciler) manageError(ctx context.Context, dbucr *kindav1beta1.DbUser, issue error) (reconcile.Result, error) {
-	log := log.FromContext(ctx)
-	dbucr.Status.Status = false
-	log.Error(issue, "an error occurred during the reconciliation")
-
-	retryInterval := 60 * time.Second
-
-	r.Recorder.Eventf(dbucr, nil, corev1.EventTypeWarning, "Reconcile error", "Can't reconcile", issue.Error())
-	// TODO: implementing reschedule calculation based on last updated time
-	return reconcile.Result{
-		RequeueAfter: retryInterval,
-	}, issue
 }
 
 func parseDbUserSecretData(engine string, data map[string][]byte) (database.Credentials, error) {
@@ -550,7 +688,7 @@ func (r *DbUserReconciler) handleTemplatedCredentials(ctx context.Context, dbcr 
 		}
 	}
 
-	if err := r.kubeHelper.HandleCreateOrUpdate(ctx, templateds.SecretK8sObj); err != nil {
+	if _, err := r.applyDbUserSecret(ctx, dbusercr, templateds.SecretK8sObj); err != nil {
 		return err
 	}
 
@@ -572,21 +710,4 @@ func (r *DbUserReconciler) getDatabaseConfigMap(ctx context.Context, dbcr *kinda
 	}
 
 	return configMap, nil
-}
-
-func (r *DbUserReconciler) addFinalizers(ctx context.Context, dbusercr *kindav1beta1.DbUser, dbcr *kindav1beta1.Database) (err error) {
-	log := log.FromContext(ctx)
-	kci.AddFinalizer(&dbusercr.ObjectMeta, "dbuser."+dbusercr.Name)
-	err = r.Update(ctx, dbusercr)
-	if err != nil {
-		log.Error(err, "error resource updating")
-		return err
-	}
-	kci.AddFinalizer(&dbcr.ObjectMeta, "dbuser."+dbusercr.Name)
-	err = r.Update(ctx, dbcr)
-	if err != nil {
-		log.Error(err, "error resource updatinsr")
-		return err
-	}
-	return nil
 }
