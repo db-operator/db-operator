@@ -64,6 +64,29 @@ type DbUserStatus struct {
 	// True after the operator has created the user or begun managing an existing user.
 	Created         bool   `json:"created"`
 	OperatorVersion string `json:"operatorVersion,omitempty"`
+	// Access type applied during the last successful reconciliation.
+	AccessType string `json:"accessType,omitempty"`
+	// Extra privileges applied during the last successful reconciliation.
+	ExtraPrivileges []string `json:"extraPrivileges,omitempty"`
+	// Whether the user was granted to the admin role during the last successful reconciliation.
+	GrantToAdmin bool `json:"grantToAdmin,omitempty"`
+	// Existing user managed during the last successful reconciliation.
+	ExistingUser string `json:"existingUser,omitempty"`
+	// Checksum of the credentials applied during the last successful reconciliation.
+	SecretChecksum string `json:"secretChecksum,omitempty"`
+	// conditions represent the current state of the DbUser resource.
+	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
+	//
+	// Standard condition types include:
+	// - "Available": the resource is fully functional
+	// - "Progressing": the resource is being created or updated
+	// - "Degraded": the resource failed to reach or maintain its desired state
+	//
+	// The status of each condition is one of True, False, or Unknown.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 //+kubebuilder:object:root=true

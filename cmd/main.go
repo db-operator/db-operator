@@ -182,11 +182,10 @@ func main() {
 
 		setupLog.Info("Registering DbUser controller")
 		if err = (&controller.DbUserReconciler{
-			Client:       mgr.GetClient(),
-			Scheme:       mgr.GetScheme(),
-			Recorder:     mgr.GetEventRecorder("dbuser-controller"),
-			Interval:     time.Duration(CLI.ReconcileInterval),
-			CheckChanges: CLI.CheckForChanges,
+			Client:   mgr.GetClient(),
+			Scheme:   mgr.GetScheme(),
+			Recorder: mgr.GetEventRecorder("dbuser-controller"),
+			Interval: time.Duration(CLI.ReconcileInterval),
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Unable to create controller", "controller", "DbUser")
 			os.Exit(1)
