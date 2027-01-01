@@ -530,8 +530,9 @@ spec:
               ready:
                 type: boolean
               serverStatus:
-                description: ServerStatus contains information about the databases
-                  and users on this instance.
+                description: |-
+                  ServerStatus contains information about the databases and users on this instance.
+                  It's set once the instance is reachable, so it's missing while credentials or the endpoint can't be fetched.
                 properties:
                   databases:
                     description: A list of databases on this instance.
@@ -568,8 +569,6 @@ spec:
                 items:
                   type: string
                 type: array
-            required:
-            - serverStatus
             type: object
         required:
         - spec
