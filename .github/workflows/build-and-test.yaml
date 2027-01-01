@@ -160,6 +160,24 @@ jobs:
   controllers-test:
     runs-on: ubuntu-latest
     needs: lint
+    strategy:
+      matrix:
+        include:
+          - environment: postgres
+            engine: postgres
+            ssl: "false"
+          - environment: postgres_ssl
+            engine: postgres
+            ssl: "true"
+          - environment: mariadb
+            engine: mysql
+            ssl: "false"
+          - environment: mariadb_ssl
+            engine: mysql
+            ssl: "true"
+          - environment: clickhouse
+            engine: clickhouse
+            ssl: "false"
     steps:
       - uses: actions/checkout@v7
       - uses: go-task/setup-task@v2
@@ -168,11 +186,14 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
       - uses: azure/setup-helm@v5.1.0
-      - uses: helmfile/helmfile-action@v2.4.9
-        with:
-          helmfile-auto-init: true
       - uses: helm/kind-action@v1.15.2
         with:
           cluster_name: db-operator-test
           config: ./helmfile/kind-config.yaml
-      - run: task test:controllers
+      - uses: helmfile/helmfile-action@v2.4.9
+        with:
+          helmfile-workdirectory: ./helmfile
+          helmfile-auto-init: true
+          helm-plugins: ""
+          helmfile-args: sync --wait --environment=${{ matrix.environment }}
+      - run: task test:controllers ENGINE=${{ matrix.engine }} SSL=${{ matrix.ssl }}
