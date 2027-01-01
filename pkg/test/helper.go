@@ -30,6 +30,14 @@ func GetMysqlHost() string {
 	return "127.0.0.1"
 }
 
+// GetMysqlAdminUsername returns the mysql admin username used by tests
+func GetMysqlAdminUsername() string {
+	if value, ok := os.LookupEnv("MYSQL_USER"); ok {
+		return value
+	}
+	return "root"
+}
+
 // GetMysqlPort set mysql port which used by unit test
 func GetMysqlPort() uint16 {
 	if value, ok := os.LookupEnv("MYSQL_PORT"); ok {

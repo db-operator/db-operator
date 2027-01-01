@@ -56,10 +56,15 @@ tasks:
     cmd: go test -count=1 -tags tests -run "TestClickhouse" ./...
 
   controllers:
-    desc: Run controller integration tests
+    desc: "Run controller integration tests against one database, e.g. task test:controllers ENGINE=postgres SSL=true"
     deps:
       - setup-envtest
+    requires:
+      vars:
+        - ENGINE
     env:
+      TEST_DB_ENGINE: "{{.ENGINE}}"
+      TEST_DB_SSL: '{{.SSL | default "false"}}'
       MYSQL_PASSWORD: qwertyu9
       MYSQL_USER: root
       MYSQL_HOST: localhost
