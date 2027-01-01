@@ -18,10 +18,18 @@ package controller_test
 
 import (
 	"context"
+	"crypto/tls"
+	"database/sql"
+	"errors"
+	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+	_ "github.com/go-sql-driver/mysql"
 
 	kindav1 "github.com/db-operator/db-operator/v2/api/v1"
 	kindav1beta1 "github.com/db-operator/db-operator/v2/api/v1beta1"
@@ -34,12 +42,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -217,16 +229,109 @@ func assertCondition(t *testing.T, dbin *kindav1.DbInstance, conditionType strin
 	assert.Equal(t, reason, condition.Reason, "condition %s", conditionType)
 }
 
+// assertWarningEvent checks that the reconciler has emitted a warning with the reason.
+// Events are emitted synchronously, so they are in the channel by the time Reconcile returns.
+func assertWarningEvent(t *testing.T, r *controller.DbInstanceReconciler, reason string) {
+	t.Helper()
+	recorder := r.Recorder.(*events.FakeRecorder)
+	var emitted []string
+	for {
+		select {
+		case event := <-recorder.Events:
+			if strings.HasPrefix(event, corev1.EventTypeWarning+" "+reason+" ") {
+				return
+			}
+			emitted = append(emitted, event)
+		default:
+			t.Errorf("no warning event with reason %s, emitted: %v", reason, emitted)
+			return
+		}
+	}
+}
+
+// createAdminWithoutUserListAccess creates a server user that passes the health check,
+// but isn't allowed to list users. The admin user of Postgres can always read pg_roles,
+// so the test is skipped there.
+func createAdminWithoutUserListAccess(t *testing.T, opts dbInstanceTestOptions) (string, string) {
+	t.Helper()
+	username := "limited_" + utilrand.String(8)
+	password := utilrand.String(16)
+
+	var db *sql.DB
+	var setup, cleanup []string
+	switch opts.Engine {
+	case "mysql":
+		tlsMode := "false"
+		if opts.SSL != nil {
+			tlsMode = "skip-verify"
+		}
+		var err error
+		db, err = sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(%s:%d)/?tls=%s", opts.Username, opts.Password, opts.Host, opts.Port, tlsMode))
+		require.NoError(t, err)
+		// Any privilege in the mysql database lets the health check run USE mysql
+		setup = []string{
+			fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", username, password),
+			fmt.Sprintf("GRANT SELECT ON mysql.db TO '%s'@'%%'", username),
+		}
+		cleanup = []string{fmt.Sprintf("DROP USER IF EXISTS '%s'@'%%'", username)}
+	case "clickhouse":
+		chOpts := &clickhouse.Options{
+			Addr: []string{fmt.Sprintf("%s:%d", opts.Host, opts.Port)},
+			Auth: clickhouse.Auth{Username: opts.Username, Password: opts.Password},
+		}
+		if opts.SSL != nil {
+			chOpts.TLS = &tls.Config{InsecureSkipVerify: true}
+		}
+		db = clickhouse.OpenDB(chOpts)
+		// Any grant in the system database makes it visible to the health check
+		setup = []string{
+			fmt.Sprintf("CREATE USER %s IDENTIFIED BY '%s'", username, password),
+			fmt.Sprintf("GRANT SELECT ON system.one TO %s", username),
+		}
+		cleanup = []string{"DROP USER IF EXISTS " + username}
+	default:
+		t.Skipf("users can always be listed on %s", opts.Engine)
+	}
+
+	t.Cleanup(func() {
+		for _, query := range cleanup {
+			_, err := db.ExecContext(context.Background(), query)
+			assert.NoError(t, err)
+		}
+		assert.NoError(t, db.Close())
+	})
+	for _, query := range setup {
+		_, err := db.ExecContext(t.Context(), query)
+		require.NoError(t, err)
+	}
+	return username, password
+}
+
 func TestControllersDbInstance(t *testing.T) {
 	opts := dbInstanceTestOptionsFromEnv(t)
 	env := testutils.BootstrapTestEnv(t)
 	c := env.Client
 
 	interval := 5 * time.Second
-	newReconciler := func(conf config.Config) *controller.DbInstanceReconciler {
-		return &controller.DbInstanceReconciler{Client: c, Interval: interval, Conf: &conf}
+	defaultConf := config.Config{DatabaseAwareness: true, ServerVersionTTL: time.Hour}
+	newReconcilerWithClient := func(c client.Client, conf config.Config) *controller.DbInstanceReconciler {
+		return &controller.DbInstanceReconciler{
+			Client:   c,
+			Interval: interval,
+			Conf:     &conf,
+			Recorder: events.NewFakeRecorder(100),
+		}
 	}
-	r := newReconciler(config.Config{DatabaseAwareness: true, ServerVersionTTL: time.Hour})
+	newReconciler := func(conf config.Config) *controller.DbInstanceReconciler {
+		return newReconcilerWithClient(c, conf)
+	}
+	// failingClient returns a client that fails the calls intercepted by funcs
+	failingClient := func(funcs interceptor.Funcs) client.Client {
+		watchClient, err := client.NewWithWatch(env.Config, client.Options{Scheme: c.Scheme()})
+		require.NoError(t, err)
+		return interceptor.NewClient(watchClient, funcs)
+	}
+	r := newReconciler(defaultConf)
 
 	t.Run("a missing DbInstance is ignored", func(t *testing.T) {
 		res, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "missing"}})
@@ -246,6 +351,8 @@ func TestControllersDbInstance(t *testing.T) {
 		assertCondition(t, dbin, "CredentialsFound", metav1.ConditionTrue, "CredentialsAvailable")
 		assertCondition(t, dbin, "EndpointFound", metav1.ConditionTrue, "EndpointDataAvailable")
 		assertCondition(t, dbin, "Healthy", metav1.ConditionTrue, "InstanceAvailable")
+		assertCondition(t, dbin, "ServerInspected", metav1.ConditionTrue, "ServerInspected")
+		assertCondition(t, dbin, "ResourcesSynced", metav1.ConditionTrue, "ResourcesSynced")
 		assert.Nil(t, meta.FindStatusCondition(dbin.Status.Conditions, "GrantRulesVerified"), "grant rules are not configured")
 
 		assert.Equal(t, opts.Engine, dbin.Status.Engine)
@@ -294,6 +401,7 @@ func TestControllersDbInstance(t *testing.T) {
 	})
 
 	t.Run("credentials secret is missing", func(t *testing.T) {
+		r := newReconciler(defaultConf)
 		f := newDbInstanceFixture(opts)
 		secret := f.Secret
 		f.Secret = nil
@@ -303,6 +411,7 @@ func TestControllersDbInstance(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, dbin.Status.Ready)
 		assertCondition(t, dbin, "CredentialsFound", metav1.ConditionFalse, "CredentialsUnavailable")
+		assertWarningEvent(t, r, "CredentialsUnavailable")
 
 		t.Run("and recovers when it's created", func(t *testing.T) {
 			f.Secret = secret
@@ -316,6 +425,7 @@ func TestControllersDbInstance(t *testing.T) {
 	})
 
 	t.Run("endpoint configmap is missing", func(t *testing.T) {
+		r := newReconciler(defaultConf)
 		f := newDbInstanceFixture(opts)
 		f.ConfigMap = nil
 		f.create(t, c)
@@ -325,9 +435,11 @@ func TestControllersDbInstance(t *testing.T) {
 		assert.False(t, dbin.Status.Ready)
 		assertCondition(t, dbin, "CredentialsFound", metav1.ConditionTrue, "CredentialsAvailable")
 		assertCondition(t, dbin, "EndpointFound", metav1.ConditionFalse, "EndpointDataUnavailable")
+		assertWarningEvent(t, r, "EndpointDataUnavailable")
 	})
 
 	t.Run("instance is not reachable", func(t *testing.T) {
+		r := newReconciler(defaultConf)
 		f := newDbInstanceFixture(opts)
 		// Nothing listens on the discard port
 		f.ConfigMap.Data["port"] = "9"
@@ -337,6 +449,7 @@ func TestControllersDbInstance(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, dbin.Status.Ready)
 		assertCondition(t, dbin, "Healthy", metav1.ConditionFalse, "InstanceNotAvailable")
+		assertWarningEvent(t, r, "InstanceNotAvailable")
 	})
 
 	t.Run("password becomes wrong", func(t *testing.T) {
@@ -379,6 +492,7 @@ func TestControllersDbInstance(t *testing.T) {
 		})
 
 		t.Run("with a missing role", func(t *testing.T) {
+			r := newReconciler(defaultConf)
 			f := newDbInstanceFixture(opts)
 			f.DbInstance.Spec.GrantRules = []*kindav1.DbInstanceGrantRule{{NamespaceRegex: ".*", Role: "missing-role", AccessLevel: "readOnly"}}
 			f.create(t, c)
@@ -387,6 +501,7 @@ func TestControllersDbInstance(t *testing.T) {
 			require.Error(t, err)
 			assert.False(t, dbin.Status.Ready)
 			assertCondition(t, dbin, "GrantRulesVerified", metav1.ConditionFalse, "RoleNotFound")
+			assertWarningEvent(t, r, "RoleNotFound")
 		})
 	})
 
@@ -445,6 +560,82 @@ func TestControllersDbInstance(t *testing.T) {
 		_, dbin, err := reconcileDbInstance(t, r, f)
 		require.NoError(t, err)
 		assert.Equal(t, 1, dbin.Status.ServerStatus.ManagedDatabasesCount)
+	})
+
+	t.Run("admin can't list users", func(t *testing.T) {
+		username, password := createAdminWithoutUserListAccess(t, opts)
+
+		t.Run("a ready instance becomes not ready", func(t *testing.T) {
+			r := newReconciler(defaultConf)
+			f := newDbInstanceFixture(opts)
+			f.create(t, c)
+			_, dbin, err := reconcileDbInstance(t, r, f)
+			require.NoError(t, err)
+			require.True(t, dbin.Status.Ready)
+
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(f.Secret), f.Secret))
+			f.Secret.Data["username"] = []byte(username)
+			f.Secret.Data["password"] = []byte(password)
+			require.NoError(t, c.Update(t.Context(), f.Secret))
+
+			_, dbin, err = reconcileDbInstance(t, r, f)
+			require.Error(t, err)
+			assert.False(t, dbin.Status.Ready)
+			assertCondition(t, dbin, "Healthy", metav1.ConditionTrue, "InstanceAvailable")
+			assertCondition(t, dbin, "ServerInspected", metav1.ConditionFalse, "ServerInspectionFailed")
+			assertWarningEvent(t, r, "ServerInspectionFailed")
+		})
+
+		t.Run("users aren't listed when nothing needs them", func(t *testing.T) {
+			r := newReconciler(config.Config{DatabaseAwareness: false, ServerVersionTTL: time.Hour})
+			f := newDbInstanceFixture(opts)
+			f.Secret.Data["username"] = []byte(username)
+			f.Secret.Data["password"] = []byte(password)
+			f.create(t, c)
+
+			_, dbin, err := reconcileDbInstance(t, r, f)
+			require.NoError(t, err)
+			assert.True(t, dbin.Status.Ready)
+			assertCondition(t, dbin, "ServerInspected", metav1.ConditionTrue, "ServerInspected")
+		})
+	})
+
+	t.Run("databases in the cluster can't be listed", func(t *testing.T) {
+		r := newReconcilerWithClient(failingClient(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*kindav1beta1.DatabaseList); ok {
+					return errors.New("list is failing")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}), defaultConf)
+		f := newDbInstanceFixture(opts)
+		f.create(t, c)
+
+		_, dbin, err := reconcileDbInstance(t, r, f)
+		require.Error(t, err)
+		assert.False(t, dbin.Status.Ready)
+		assertCondition(t, dbin, "ResourcesSynced", metav1.ConditionFalse, "DatabasesNotListed")
+		assertWarningEvent(t, r, "DatabasesNotListed")
+	})
+
+	t.Run("referenced resources can't be labeled", func(t *testing.T) {
+		r := newReconcilerWithClient(failingClient(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.Secret); ok {
+					return k8serrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, obj.GetName(), errors.New("not allowed"))
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}), defaultConf)
+		f := newDbInstanceFixture(opts)
+		f.create(t, c)
+
+		_, dbin, err := reconcileDbInstance(t, r, f)
+		require.Error(t, err)
+		assert.False(t, dbin.Status.Ready)
+		assertCondition(t, dbin, "ResourcesSynced", metav1.ConditionFalse, "ReferencesNotLabeled")
+		assertWarningEvent(t, r, "ReferencesNotLabeled")
 	})
 
 	t.Run("server version is cached until its TTL expires", func(t *testing.T) {

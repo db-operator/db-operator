@@ -50,6 +50,8 @@ var (
 	conditionTypeEndpointFound      = "EndpointFound"
 	conditionTypeHealthy            = "Healthy"
 	conditionTypeGrantRulesVerified = "GrantRulesVerified"
+	conditionTypeServerInspected    = "ServerInspected"
+	conditionTypeResourcesSynced    = "ResourcesSynced"
 )
 
 // DbInstanceReconciler reconciles a DbInstance object
@@ -106,14 +108,7 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// Fetching admin credentials
 	dbuser, err := r.fetchCredentials(ctx, dbin)
 	if err != nil {
-		log.Error(err, "Failed to fetch credentials from source")
-		meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
-			Type:    conditionTypeCredentialsFound,
-			Status:  metav1.ConditionFalse,
-			Reason:  "CredentialsUnavailable",
-			Message: fmt.Sprintf("Error occurred while fetching: %s", err.Error()),
-		})
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeCredentialsFound, "CredentialsUnavailable", fmt.Errorf("fetching credentials: %w", err))
 	}
 	meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
 		Type:    conditionTypeCredentialsFound,
@@ -125,14 +120,7 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// Fetch endpoint data
 	genericDB, err := r.fetchEndpoint(ctx, dbin)
 	if err != nil {
-		log.Error(err, "Failed to fetch endpoint data")
-		meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
-			Type:    conditionTypeEndpointFound,
-			Status:  metav1.ConditionFalse,
-			Reason:  "EndpointDataUnavailable",
-			Message: fmt.Sprintf("Error occurred while fetching: %s", err.Error()),
-		})
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeEndpointFound, "EndpointDataUnavailable", fmt.Errorf("fetching endpoint data: %w", err))
 	}
 	meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
 		Type:    conditionTypeEndpointFound,
@@ -155,26 +143,18 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	db, err := dbinstance.MakeInterface(genericDB)
 	if err != nil {
-		log.Error(err, "Failed to create database interface")
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeEndpointFound, "EngineNotSupported", err)
 	}
 
 	if dbin.Status.Version == "" || time.Now().After(time.Unix(dbin.Status.VersionTTL, 10)) {
 		dbin.Status.Version, err = db.GetServerVersion(ctx, dbuser)
 		if err != nil {
-			log.Error(err, "Failed to get server version")
-			dbin.Status.Ready = false
-			meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
-				Type:    conditionTypeHealthy,
-				Status:  metav1.ConditionFalse,
-				Reason:  "InstanceNotAvailable",
-				Message: fmt.Sprintf("Error occurred while checking instance status: %s", err.Error()),
-			})
-			return ctrl.Result{}, err
+			return r.failReconcile(ctx, dbin, conditionTypeHealthy, "InstanceNotAvailable", fmt.Errorf("getting server version: %w", err))
 		}
 		dbin.Status.VersionTTL = time.Now().Add(r.Conf.ServerVersionTTL).Unix()
 	}
 
+	// A failed health check is retried with the interval instead of the error backoff
 	if err := db.CheckStatus(ctx, dbuser); err != nil {
 		dbin.Status.Ready = false
 		meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
@@ -193,39 +173,22 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		Message: "Instance is available",
 	})
 
-	users, err := db.ListUsers(ctx, dbuser)
+	users, err := r.inspectServer(ctx, dbin, db, dbuser)
 	if err != nil {
-		log.Error(err, "failed to list users")
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeServerInspected, "ServerInspectionFailed", err)
 	}
-
-	if r.Conf.DatabaseAwareness {
-		databases, err := db.ListDatabases(ctx, dbuser)
-		if err != nil {
-			log.Error(err, "Failed to list databases")
-			return ctrl.Result{}, err
-		}
-
-		dbin.Status.ServerStatus.DatabasesCount = len(databases)
-		dbin.Status.ServerStatus.Databases = databases
-		// We need users for grants, but if the database awareness is disabled
-		// we don't store them into crds
-		dbin.Status.ServerStatus.Users = users
-	}
+	meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
+		Type:    conditionTypeServerInspected,
+		Status:  metav1.ConditionTrue,
+		Reason:  "ServerInspected",
+		Message: "Server was inspected successfully",
+	})
 
 	if dbin.Spec.GrantRules != nil {
 		for _, rule := range dbin.Spec.GrantRules {
 			if !slices.Contains(users, rule.Role) {
-				err := fmt.Errorf("user %s specified in grant rules does not exist", rule.Role)
-				meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
-					Type:    conditionTypeGrantRulesVerified,
-					Status:  metav1.ConditionFalse,
-					Reason:  "RoleNotFound",
-					Message: fmt.Sprintf("Grant Rules are configured to assign a missing role, please create a role first: %s", err.Error()),
-				})
-				dbin.Status.Ready = false
-				log.Error(err, "Grant rule user does not exist")
-				return ctrl.Result{}, err
+				err := fmt.Errorf("grant rules assign the role %s, which does not exist, please create it first", rule.Role)
+				return r.failReconcile(ctx, dbin, conditionTypeGrantRulesVerified, "RoleNotFound", err)
 			}
 		}
 		meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
@@ -239,8 +202,7 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	managedDBCount := 0
 	dbList := &kindav1beta1.DatabaseList{}
 	if err := r.List(ctx, dbList); err != nil {
-		log.Error(err, "Couldn't list databases in the cluster")
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeResourcesSynced, "DatabasesNotListed", fmt.Errorf("listing databases in the cluster: %w", err))
 	}
 	for _, db := range dbList.Items {
 		if db.Spec.Instance == dbin.Name && db.Status.Status {
@@ -250,9 +212,14 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	dbin.Status.ServerStatus.ManagedDatabasesCount = managedDBCount
 
 	if err := r.labelReferencedResources(ctx, dbin); err != nil {
-		log.Error(err, "Failed to label referenced resources")
-		return ctrl.Result{}, err
+		return r.failReconcile(ctx, dbin, conditionTypeResourcesSynced, "ReferencesNotLabeled", fmt.Errorf("labeling referenced resources: %w", err))
 	}
+	meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
+		Type:    conditionTypeResourcesSynced,
+		Status:  metav1.ConditionTrue,
+		Reason:  "ResourcesSynced",
+		Message: "Managed databases are counted and referenced resources are labeled",
+	})
 
 	dbin.Status.NamespaceFilters = []string{}
 	if dbin.Spec.NamespaceFilters != nil {
@@ -269,6 +236,55 @@ func (r *DbInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 }
 
 // SetupWithManager sets up the controller with the Manager.
+// failReconcile marks the instance as not ready and records why.
+// The deferred status patch in Reconcile persists the change.
+func (r *DbInstanceReconciler) failReconcile(
+	ctx context.Context,
+	dbin *kindav1.DbInstance,
+	conditionType, reason string,
+	err error,
+) (ctrl.Result, error) {
+	log.FromContext(ctx).Error(err, reason)
+	dbin.Status.Ready = false
+	meta.SetStatusCondition(&dbin.Status.Conditions, metav1.Condition{
+		Type:    conditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: err.Error(),
+	})
+	r.Recorder.Eventf(dbin, nil, corev1.EventTypeWarning, reason, "Reconcile", "%s", err.Error())
+	return ctrl.Result{}, err
+}
+
+// inspectServer lists the users and databases of the server, but only when they are needed:
+// users for grant rules and database awareness, databases for database awareness only.
+func (r *DbInstanceReconciler) inspectServer(
+	ctx context.Context,
+	dbin *kindav1.DbInstance,
+	db database.Database,
+	dbuser *database.DatabaseUser,
+) ([]string, error) {
+	if !r.Conf.DatabaseAwareness && dbin.Spec.GrantRules == nil {
+		return nil, nil
+	}
+
+	users, err := db.ListUsers(ctx, dbuser)
+	if err != nil {
+		return nil, fmt.Errorf("listing users: %w", err)
+	}
+
+	if r.Conf.DatabaseAwareness {
+		databases, err := db.ListDatabases(ctx, dbuser)
+		if err != nil {
+			return nil, fmt.Errorf("listing databases: %w", err)
+		}
+		dbin.Status.ServerStatus.DatabasesCount = len(databases)
+		dbin.Status.ServerStatus.Databases = databases
+		dbin.Status.ServerStatus.Users = users
+	}
+	return users, nil
+}
+
 func (r *DbInstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&kindav1.DbInstance{}).

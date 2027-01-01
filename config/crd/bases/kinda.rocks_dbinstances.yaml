@@ -532,7 +532,7 @@ spec:
               serverStatus:
                 description: |-
                   ServerStatus contains information about the databases and users on this instance.
-                  It's set once the instance is reachable, so it's missing while credentials or the endpoint can't be fetched.
+                  It's set once the instance is reachable.
                 properties:
                   databases:
                     description: A list of databases on this instance.

@@ -122,7 +122,7 @@ type DbInstanceStatus struct {
 	// Which version of the db-operator is used to manage this instance
 	OperatorVersion string `json:"operatorVersion,omitempty"`
 	// ServerStatus contains information about the databases and users on this instance.
-	// It's set once the instance is reachable, so it's missing while credentials or the endpoint can't be fetched.
+	// It's set once the instance is reachable.
 	// +optional
 	ServerStatus *DbInstanceServerStatus `json:"serverStatus,omitempty"`
 	// MainEndpoint contains information about the host and port of this instance.
